@@ -125,6 +125,7 @@ func (c *snapshots) get(ctx context.Context, immediate bool) (*snapshot, bool, e
 		since = since.Add(-checkInterval)
 	}
 	builds := 0
+	var impatient <-chan time.Time // one deadline for every wait of this request
 	for {
 		snap, stale, next, err := c.step(since, builds)
 		if err != nil {
@@ -133,8 +134,7 @@ func (c *snapshots) get(ctx context.Context, immediate bool) (*snapshot, bool, e
 		if next == nil {
 			return snap, stale, nil
 		}
-		var impatient <-chan time.Time
-		if snap != nil && !immediate {
+		if snap != nil && !immediate && impatient == nil {
 			impatient = time.After(patience)
 		}
 		select {
