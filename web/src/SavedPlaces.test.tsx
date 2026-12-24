@@ -96,6 +96,40 @@ test('a shared comparison never changes the places the visitor ticked', async ()
   expect(ticked()).toEqual([cedar])
 })
 
+test('an edit after Back saves the comparison on screen, and a reload keeps unsaved places in it', async () => {
+  const [alder, birch, cedar, dogwood] = names
+  localStorage.setItem('gai.saved', JSON.stringify(names.map(id => ({ id, status: 'Regular', note: '', cmp: id === alder || id === birch }))))
+  const ticked = () => (JSON.parse(localStorage.getItem('gai.saved')!) as { id: string; cmp: boolean }[]).filter(entry => entry.cmp).map(entry => entry.id)
+  const compare = (name: string) => screen.findByRole('button', { name: new RegExp(`^Compare ${name}`) })
+  const visitor = userEvent.setup()
+  const view = render(<App />)
+
+  await visitor.click(await screen.findByRole('button', { name: 'Saved places, 4' }))
+  await visitor.click(savedPanel().getByRole('button', { name: 'Compare 2' }))
+  await visitor.click(await screen.findByRole('button', { name: 'Close comparison' }))
+  await visitor.click(await compare(cedar))
+  history.back()
+  await screen.findByRole('heading', { name: 'Comparing 2 places' })
+  expect(ticked()).toEqual([alder, birch, cedar])
+
+  await visitor.click(await compare(dogwood))
+  expect(ticked()).toEqual([alder, birch, dogwood])
+  await visitor.click(screen.getByRole('button', { name: 'Close comparison' }))
+  expect((await compare(dogwood)).getAttribute('aria-pressed')).toBe('true')
+
+  view.unmount()
+  localStorage.clear()
+  history.replaceState(null, '', '/')
+  const unsaved = render(<App />)
+  for (const name of names.slice(0, 3)) await visitor.click(await compare(name))
+  await visitor.click(document.getElementById('compare-open')!)
+  await screen.findByRole('heading', { name: 'Comparing 3 places' })
+  unsaved.unmount()
+  render(<App />)
+  await visitor.click(await screen.findByRole('button', { name: 'Back to saved' }))
+  for (const name of names.slice(0, 3)) expect((await screen.findByRole<HTMLInputElement>('checkbox', { name: `Compare ${name}` })).checked).toBe(true)
+})
+
 test('a browser that blocks storage still opens and saves for the visit', async () => {
   vi.stubGlobal('localStorage', undefined)
   vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => { throw new DOMException('Denied', 'SecurityError') })
