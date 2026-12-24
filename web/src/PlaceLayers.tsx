@@ -29,7 +29,7 @@ function drawMark(mark: Mark, selected: boolean) {
   const size = selected ? 58 : 38
   const canvas = document.createElement('canvas')
   canvas.width = canvas.height = size * PIXELS
-  const context = canvas.getContext('2d')
+  const context = canvas.getContext('2d', { willReadFrequently: true })
   if (!context) return null
   context.scale(size * PIXELS / BOX, size * PIXELS / BOX)
   context.translate((BOX - 40) / 2, (BOX - 40) / 2)
