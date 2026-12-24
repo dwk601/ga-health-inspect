@@ -1,0 +1,89 @@
+name: GA Inspect
+
+on:
+  pull_request:
+  # Caches saved on master are the only ones a new pull request can reuse.
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ETL_SCHEMA_REF: 2df8b5107b6ad39a6e7321c569598ef07790b3d9
+  ETL_SCHEMA_SHA256: c55a61dc5202576724b9c7e4360633ad0755ae9b8a5024236d4ba52425011b69
+
+jobs:
+  checks:
+    # Branch protection requires this name.
+    name: GA Inspect / checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ETL_SCHEMA_PATH: ${{ github.workspace }}/.ci-etl/schema.sql
+      PROJECT: ga-ui-ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dwk601/ga_health_inspect_etl
+          ref: ${{ env.ETL_SCHEMA_REF }}
+          path: .ci-etl
+          sparse-checkout: schema.sql
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: echo "$ETL_SCHEMA_SHA256  $ETL_SCHEMA_PATH" | sha256sum --check
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - run: make setup
+      - run: make db-up
+      - run: make services-check
+      - run: make check
+      - if: always()
+        run: make db-down
+
+  smoke:
+    # Branch protection requires this name.
+    name: GA Inspect / smoke
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      ETL_SCHEMA_PATH: ${{ github.workspace }}/.ci-etl/schema.sql
+      PROJECT: ga-ui-cismoke-${{ github.run_id }}-${{ github.run_attempt }}
+      SMOKE_IMAGE: ga-health-inspect:ci-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dwk601/ga_health_inspect_etl
+          ref: ${{ env.ETL_SCHEMA_REF }}
+          path: .ci-etl
+          sparse-checkout: schema.sql
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - run: echo "$ETL_SCHEMA_SHA256  $ETL_SCHEMA_PATH" | sha256sum --check
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          provenance: false
+          tags: ${{ env.SMOKE_IMAGE }}
+          cache-from: type=gha,scope=smoke
+          cache-to: type=gha,scope=smoke,mode=max
+      - run: make smoke

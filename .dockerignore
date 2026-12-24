@@ -19,3 +19,9 @@ CLAUDE.md
 DESIGN.md
 PRODUCT.md
 README.md
+
+# CI-only files: changing them must not invalidate the application layers
+.github/
+.ci-etl/
+scripts/
+Makefile
