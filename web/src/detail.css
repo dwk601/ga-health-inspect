@@ -65,7 +65,7 @@
 .contact-links { display: flex; flex-wrap: wrap; column-gap: 18px; }
 .contact-links a, .report-link { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; color: var(--ink); text-underline-offset: 3px; }
 .verdict { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 20px; margin: 20px 0; }
-.verdict > p { flex: 1 1 64px; font-size: 13px; color: var(--ink-muted); }
+.verdict > p { flex: 1 1 max-content; font-size: 13px; color: var(--ink-muted); }
 .verdict-score { flex: none; white-space: nowrap; font-size: 76px; line-height: 0.86; font-weight: 300; letter-spacing: -0.05em; }
 .verdict-unscored { font-size: 26px; line-height: 1.15; font-weight: 400; }
 .detail-summary { font-size: 18px; line-height: 1.42; text-wrap: pretty; }
