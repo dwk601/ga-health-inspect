@@ -2,7 +2,7 @@ import { Component, Suspense, lazy, useCallback, useEffect, useRef, useState, ty
 import { ClientResponseError, type RecordModel } from 'pocketbase'
 import { pb, errorMessage, refreshAuth } from './api'
 import { distanceMiles, geolocationFailureMessage, getPreciseLocation, type LocationFix } from './geolocation'
-import type { Contribution } from './types'
+import type { Contribution, Detail } from './types'
 
 type Item = Contribution & RecordModel
 type Removal = { kind: 'ratings' | 'comments'; item: Item; launcher: HTMLButtonElement }
@@ -31,7 +31,7 @@ function RatingPicker({ value, disabled }: { value: number | undefined; disabled
   </fieldset>
 }
 
-export function CommunityPanel({ facilityId, mapped, coordinates, origin, retryMap, user, refresh, onSignIn }: { facilityId: string; mapped?: boolean; coordinates: [number, number] | null | undefined; origin: LocationFix | null; retryMap: (() => void) | null; user: RecordModel | null; refresh: () => void; onSignIn: () => void }) {
+export function CommunityPanel({ facilityId, average, mapped, coordinates, origin, retryMap, user, refresh, onSignIn }: { facilityId: string; average: Detail['community']; mapped?: boolean; coordinates: [number, number] | null | undefined; origin: LocationFix | null; retryMap: (() => void) | null; user: RecordModel | null; refresh: () => void; onSignIn: () => void }) {
   const [ratings, setRatings] = useState<Item[]>([]); const [comments, setComments] = useState<Item[]>([])
   const [message, setMessage] = useState(''); const [loadError, setLoadError] = useState(''); const [loaded, setLoaded] = useState(false); const [version, setVersion] = useState(0)
   const [editing, setEditing] = useState<string | null>(null)
@@ -166,28 +166,29 @@ export function CommunityPanel({ facilityId, mapped, coordinates, origin, retryM
 
   return <section className="community" aria-labelledby="community-title">
     <h2 id="community-title" tabIndex={-1}>Visitor experience · 1–5</h2>
+    <p className="visitor-average">{average.ratingAverage == null ? 'No average yet' : `${average.ratingAverage.toFixed(1)} average`} · {average.ratingCount} {average.ratingCount === 1 ? 'rating' : 'ratings'}</p>
     <p className="muted">Visitor ratings reflect personal experiences. They are not a safety score.</p>
     {user?.verified ? <div className="contribute">
       <form onSubmit={e => submit(e, 'ratings')} className="compact-form">
         <p className="muted">Enable location while you're here to rate. Comments don't require location.</p>
-        <div className={`notice ${mapped === true && (eligibility.state === 'far' || eligibility.state === 'outside') ? 'location-warning' : ''}`} role="status"><p id="rating-location">{mapped === false ? 'This facility has no map location, so ratings are unavailable.' : mapped === undefined ? retryMap ? "Map data is unavailable, so your location can't be checked for rating right now. You can still comment." : 'Loading map location…' : eligibility.text}</p>{mapped === undefined && retryMap && <button type="button" onClick={retryMap}>Retry map data</button>}{mapped === true && <button type="button" onClick={() => void checkLocation()} disabled={ratingPending || eligibility.state === 'checking'}>{eligibility.state === 'unknown' ? 'Check my location' : 'Check again'}</button>}</div>
+        <div className={`notice ${mapped === true && (eligibility.state === 'far' || eligibility.state === 'outside') ? 'location-warning' : ''}`} role="status"><p id="rating-location">{mapped === false ? 'This facility has no map location, so ratings are unavailable.' : mapped === undefined ? retryMap ? "Map data is unavailable, so your location can't be checked for rating right now. You can still comment." : 'Loading map location…' : eligibility.text}</p>{mapped === undefined && retryMap && <button type="button" className="button" onClick={retryMap}>Retry map data</button>}{mapped === true && <button type="button" className="button" onClick={() => void checkLocation()} disabled={ratingPending || eligibility.state === 'checking'}>{eligibility.state === 'unknown' ? 'Check my location' : 'Check again'}</button>}</div>
         <RatingPicker key={`${user.id}-${ownRating ?? 'new'}`} value={ownRating} disabled={pickerBlocked} />
-        <button type="submit" className="primary" disabled={ratingPending || locationBlocked}>{ratingPending ? 'Saving…' : ownRating ? 'Update rating' : 'Save rating'}</button>
+        <button type="submit" className="button button-primary" disabled={ratingPending || locationBlocked}>{ratingPending ? 'Saving…' : ownRating ? 'Update rating' : 'Save rating'}</button>
       </form>
       <form className="comment-composer" onSubmit={e => submit(e, 'comments')}>
         <label htmlFor="comment">Your comment<textarea id="comment" name="body" maxLength={2000} required rows={3} placeholder="What was your visit like?" /></label>
-        <button type="submit" className="primary" disabled={commentPending}>{commentPending ? 'Saving…' : 'Post comment'}</button>
+        <button type="submit" className="button button-primary" disabled={commentPending}>{commentPending ? 'Saving…' : 'Post comment'}</button>
       </form>
     </div> : <div className="notice contribute-prompt">{user
-      ? <p>Verify your email to post a rating or comment. Ratings require being at the place. <button className="text-button" onClick={resendVerification}>Resend verification email</button></p>
-      : <><p>Sign in with a verified email to rate this place or leave a comment. Ratings require being at the place.</p><button onClick={onSignIn}>Sign in to contribute</button></>}</div>}
+      ? <p>Verify your email to post a rating or comment. Ratings require being at the place. <button className="link-button" onClick={resendVerification}>Resend verification email</button></p>
+      : <><p>Sign in with a verified email to rate this place or leave a comment. Ratings require being at the place.</p><button type="button" className="button" onClick={onSignIn}>Sign in to contribute</button></>}</div>}
     <p role="status" className="form-status">{message || loadError || (!loaded ? 'Loading visitor contributions…' : '')}</p>
 
     <h3>Ratings{ratings.length > 0 && <span className="count">{ratings.length}</span>}</h3>
     {loaded && ratings.length === 0 && <p className="muted">No ratings yet.</p>}
     <ul className="contributions">{ratings.map(item => <li key={item.id}>
       <div className="contribution-head">{byline(item)}<span className="rating-value">{item.rating}<small>/5</small></span></div>
-      {canRemove(item) && <button type="button" className="text-button" onClick={e => requestRemoval('ratings', item, e.currentTarget)}>Remove rating</button>}{adminId(item)}
+      {canRemove(item) && <button type="button" className="link-button" onClick={e => requestRemoval('ratings', item, e.currentTarget)}>Remove rating</button>}{adminId(item)}
     </li>)}</ul>
 
     <h3>Comments{comments.length > 0 && <span className="count">{comments.length}</span>}</h3>
@@ -197,18 +198,18 @@ export function CommunityPanel({ facilityId, mapped, coordinates, origin, retryM
       {editing === item.id ? <form onSubmit={e => saveEdit(e, item)} className="edit-form">
         <label htmlFor={`edit-${item.id}`} className="sr-only">Edit your comment</label>
         <textarea id={`edit-${item.id}`} name="body" defaultValue={item.body} maxLength={2000} required rows={3} autoFocus />
-        <div className="actions"><button type="submit" className="primary">Save</button><button type="button" onClick={() => setEditing(null)}>Cancel</button></div>
+        <div className="actions"><button type="submit" className="button button-primary">Save</button><button type="button" className="button" onClick={() => setEditing(null)}>Cancel</button></div>
       </form> : <>
         <p className="comment-body">{item.body}</p>
         <div className="actions">
-          {user?.id === item.owner && <button className="text-button" onClick={() => setEditing(item.id)}>Edit comment</button>}
-          {canRemove(item) && <button type="button" className="text-button" onClick={e => requestRemoval('comments', item, e.currentTarget)}>Remove comment</button>}
+          {user?.id === item.owner && <button className="link-button" onClick={() => setEditing(item.id)}>Edit comment</button>}
+          {canRemove(item) && <button type="button" className="link-button" onClick={e => requestRemoval('comments', item, e.currentTarget)}>Remove comment</button>}
         </div>
       </>}
       {adminId(item)}
     </li>)}</ul>
 
-    {user?.verified && user.role === 'admin' && <form onSubmit={role} className="role-form"><h3>Change user role</h3><label htmlFor="user-id">User ID<input id="user-id" name="userId" required /></label><label htmlFor="user-role">Role<select id="user-role" name="role"><option value="user">User</option><option value="moderator">Moderator</option><option value="admin">Admin</option></select></label><button type="submit">Update role</button></form>}
+    {user?.verified && user.role === 'admin' && <form onSubmit={role} className="role-form"><h3>Change user role</h3><label htmlFor="user-id">User ID<input id="user-id" name="userId" required /></label><label htmlFor="user-role">Role<select id="user-role" name="role"><option value="user">User</option><option value="moderator">Moderator</option><option value="admin">Admin</option></select></label><button type="submit" className="button">Update role</button></form>}
     {removal && <RemovalImportBoundary onFailure={removalLoadFailed}>
       <Suspense fallback={<p role="status">Loading removal confirmation…</p>}>
         <Confirmation kind={removal.kind} launcher={removal.launcher} onRemove={() => remove(removal.kind, removal.item)} onClose={() => setRemoval(null)} />
