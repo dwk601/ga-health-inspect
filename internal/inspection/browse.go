@@ -714,6 +714,27 @@ func (s *snapshot) suggest(p *predicate, found result, cities, counties map[stri
 	return result
 }
 
+// onlyScoreBoundsNull reports whether null appears nowhere but the nullable score bounds.
+// Decoding alone would silently turn any other null into a default or a zero coordinate.
+func onlyScoreBoundsNull(value any) bool {
+	switch value := value.(type) {
+	case nil:
+		return false
+	case map[string]any:
+		for key, item := range value {
+			if item == nil && (key == "minScore" || key == "maxScore") {
+				continue
+			}
+			if !onlyScoreBoundsNull(item) {
+				return false
+			}
+		}
+	case []any:
+		return !slices.ContainsFunc(value, func(item any) bool { return !onlyScoreBoundsNull(item) })
+	}
+	return true
+}
+
 // readBrowse applies the same JSON and origin rules as readBoundedJSON, reporting size separately.
 func readBrowse(e *core.RequestEvent, target *browseRequest) (int, string) {
 	mediaType, _, err := mime.ParseMediaType(e.Request.Header.Get("Content-Type"))
@@ -730,7 +751,8 @@ func readBrowse(e *core.RequestEvent, target *browseRequest) (int, string) {
 	if len(body) > browseBodyLimit {
 		return http.StatusRequestEntityTooLarge, "request_too_large"
 	}
-	if err != nil || decodeStrict(body, target) != nil {
+	var fields any
+	if err != nil || decodeStrict(body, target) != nil || json.Unmarshal(body, &fields) != nil || !onlyScoreBoundsNull(fields) {
 		return http.StatusBadRequest, "invalid_request"
 	}
 	if code := target.normalize(); code != "" {

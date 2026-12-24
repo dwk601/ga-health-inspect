@@ -947,6 +947,26 @@ INSERT INTO public.etl_runs(started,finished,status,options,next_page) VALUES (n
 		if filtered.Total != 1 || filtered.Hidden != 111 || filtered.Facilities[0].ID != "browse-unmapped" || !maps.Equal(filtered.Facets.Grades, map[string]int{"A": 106, "B": 0, "C": 1, "U": 0}) {
 			t.Fatalf("grade and date filters: %+v", filtered)
 		}
+		for payload, want := range map[string]int{
+			`null`:                                          400,
+			`{"filters":null}`:                              400,
+			`{"filters":{"q":null}}`:                        400,
+			`{"filters":{"grade":null}}`:                    400,
+			`{"filters":{"since":null}}`:                    400,
+			`{"filters":{},"limit":null}`:                   400,
+			`{"filters":{},"offset":null}`:                  400,
+			`{"filters":{},"scope":null}`:                   400,
+			`{"filters":{"q":5}}`:                           400,
+			`{"filters":{"minScore":[null]}}`:               400,
+			`{"filters":{"minScore":null,"maxScore":null}}`: 200,
+			`{"filters":{},"scope":{"kind":"nearby","coordinates":[null,null],"radius":25}}`: 400,
+			`{"filters":{},"scope":{"kind":"state","bounds":null}}`:                          400,
+		} {
+			code, _, body := request(server, "/api/inspect/browse", map[string]string{"Content-Type": "application/json"}, payload)
+			if code != want || want == 400 && !strings.Contains(string(body), "invalid_request") {
+				t.Errorf("browse %s: %d %.200s", payload, code, body)
+			}
+		}
 		county := browse(`{"filters":{"q":"chat","county":"Fulton"}}`)
 		if county.Total != 0 || !slices.Equal(county.Suggestions.Counties, []count{{"Chatham", 1}}) {
 			t.Fatalf("county suggestion: %+v", county.Suggestions)
