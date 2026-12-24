@@ -43,13 +43,19 @@ type metadata struct {
 	Blob        string `json:"blob"`
 }
 
-type pendingBuild struct {
+// flight is one shared piece of source work. It has its own lifetime, so a waiter that
+// leaves cannot cancel it. err may be read once done is closed.
+type flight struct {
 	done chan struct{}
-	snap *snapshot
 	err  error
 }
 
 // snapshots owns the one active immutable snapshot and its Redis last-good copy.
+//
+// Two facts drive it: the generation last observed in the source, and the current snapshot.
+// A request may be served as fresh only when they agree and the observation is recent enough
+// for it. Otherwise get takes the one missing step, checking or building, and looks again.
+// Each step has at most one flight, so requests never hold more than two source connections.
 type snapshots struct {
 	store  *store
 	client *redis.Client
@@ -58,14 +64,17 @@ type snapshots struct {
 	ctx    context.Context
 	stop   context.CancelFunc
 
-	mu         sync.Mutex
-	current    *snapshot
-	pending    *pendingBuild
+	mu       sync.Mutex
+	current  *snapshot
+	checking *flight
+	building *flight
+
 	generation string
 	checkErr   error
-	checkedAt  time.Time
-	failures   int
-	retryAt    time.Time
+	checkedAt  time.Time // start of the last conclusive check; zero requires a new one
+
+	failures int
+	retryAt  time.Time
 }
 
 func newSnapshots(s *store, logger *slog.Logger) *snapshots {
@@ -102,64 +111,82 @@ func (c *snapshots) close() {
 	}
 }
 
-// get returns the snapshot to serve and whether it is stale. immediate validates the ETL
-// generation now instead of trusting a recent check.
+// get returns the snapshot to serve and whether it is stale. immediate requires the ETL
+// generation to be checked after this call instead of trusting a recent check.
 func (c *snapshots) get(ctx context.Context, immediate bool) (*snapshot, bool, error) {
-	generation, err := c.checkGeneration(ctx, immediate)
-	if err != nil {
-		return c.fallback(ctx, err)
+	since := time.Now()
+	if !immediate {
+		since = since.Add(-checkInterval)
 	}
-	c.mu.Lock()
-	if current := c.current; current != nil && current.generation == generation {
-		if time.Since(current.generatedAt) >= maxAge {
-			// Same generation: refresh enrichment and geocoding behind the response.
-			c.startLocked(generation)
+	for {
+		snap, stale, next, err := c.step(since)
+		if snap != nil {
+			return snap, stale, nil
 		}
-		stale := c.failures > 0
-		c.mu.Unlock()
-		return current, stale, nil
-	}
-	build := c.startLocked(generation)
-	c.mu.Unlock()
-	if build == nil {
-		return c.fallback(ctx, errors.New("inspection refresh backing off"))
-	}
-	select {
-	case <-build.done:
-		if build.err != nil {
-			return c.fallback(ctx, build.err)
+		if err != nil {
+			return c.fallback(ctx, err)
 		}
-		return build.snap, false, nil
-	case <-ctx.Done():
-		return c.fallback(ctx, ctx.Err())
+		select {
+		case <-next.done:
+			if next.err != nil {
+				return c.fallback(ctx, next.err)
+			}
+		case <-ctx.Done():
+			return c.fallback(ctx, ctx.Err())
+		}
 	}
 }
 
-func (c *snapshots) checkGeneration(ctx context.Context, immediate bool) (string, error) {
-	c.mu.Lock()
-	if !immediate && !c.checkedAt.IsZero() && time.Since(c.checkedAt) < checkInterval {
-		defer c.mu.Unlock()
-		return c.generation, c.checkErr
-	}
-	c.mu.Unlock()
-	var latest string
-	err := errors.New("source unavailable")
-	if c.store.pool != nil {
-		queryCtx, cancel := context.WithTimeout(ctx, queryTimeout)
-		latest, err = generation(queryCtx, c.store.pool)
-		cancel()
-	}
-	// A departing client says nothing about the source.
-	if ctx.Err() != nil {
-		return "", ctx.Err()
-	}
-	if err != nil {
-		c.logger.Warn("Inspection source failed", "error", err)
-	}
+// step returns the validated snapshot, the flight to wait for, or why neither is possible.
+func (c *snapshots) step(since time.Time) (*snapshot, bool, *flight, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.generation, c.checkErr, c.checkedAt = latest, err, time.Now()
-	return latest, err
+	backingOff := time.Now().Before(c.retryAt)
+	switch {
+	case c.checkedAt.Before(since):
+		return nil, false, c.checkLocked(), nil
+	case c.checkErr != nil:
+		return nil, false, nil, c.checkErr
+	case c.current != nil && c.current.generation == c.generation:
+		if time.Since(c.current.generatedAt) >= maxAge && !backingOff {
+			// Same generation: refresh enrichment and geocoding behind the response.
+			c.buildLocked()
+		}
+		return c.current, c.failures > 0, nil, nil
+	case c.building == nil && backingOff:
+		return nil, false, nil, errors.New("inspection refresh backing off")
+	}
+	return nil, false, c.buildLocked(), nil
+}
+
+// checkLocked joins the running generation check or starts one.
+func (c *snapshots) checkLocked() *flight {
+	if c.checking != nil {
+		return c.checking
+	}
+	check, before, started := &flight{done: make(chan struct{})}, c.current, time.Now()
+	c.checking = check
+	go func() {
+		defer close(check.done)
+		latest, err := "", errors.New("source unavailable")
+		if c.store.pool != nil {
+			ctx, cancel := context.WithTimeout(c.ctx, queryTimeout)
+			latest, err = generation(ctx, c.store.pool)
+			cancel()
+		}
+		if err != nil && c.ctx.Err() == nil {
+			c.logger.Warn("Inspection source failed", "error", err)
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.checking, check.err = nil, err
+		c.generation, c.checkErr, c.checkedAt = latest, err, started
+		if c.current != before {
+			// The snapshot replaced meanwhile may be newer than what this check read.
+			c.checkedAt = time.Time{}
+		}
+	}()
+	return check
 }
 
 func (c *snapshots) fallback(ctx context.Context, cause error) (*snapshot, bool, error) {
@@ -182,46 +209,47 @@ func (c *snapshots) fallback(ctx context.Context, cause error) (*snapshot, bool,
 	return current, true, nil
 }
 
-// startLocked joins the running build or starts one; it returns nil while backing off.
-// The build has its own lifetime, so a waiter that leaves cannot cancel it.
-func (c *snapshots) startLocked(generation string) *pendingBuild {
-	if c.pending != nil {
-		return c.pending
+// buildLocked joins the running build or starts one for the observed generation.
+func (c *snapshots) buildLocked() *flight {
+	if c.building != nil {
+		return c.building
 	}
-	if time.Now().Before(c.retryAt) {
-		return nil
-	}
-	build := &pendingBuild{done: make(chan struct{})}
-	c.pending = build
-	cold := c.current == nil
+	build, cold, target := &flight{done: make(chan struct{})}, c.current == nil, c.generation
+	c.building = build
 	go func() {
 		ctx, cancel := context.WithTimeout(c.ctx, buildTimeout)
 		defer cancel()
 		request := &cacheRequest{cache: c}
+		var snap *snapshot
 		var blob []byte
+		var err error
 		if cold {
-			build.snap = c.load(ctx, request, c.metaKey(generation))
-			if build.snap != nil && time.Since(build.snap.generatedAt) >= maxAge {
-				build.snap = nil
+			snap = c.load(ctx, request, c.metaKey(target))
+			if snap != nil && time.Since(snap.generatedAt) >= maxAge {
+				snap = nil
 			}
 		}
-		if build.snap == nil {
-			build.snap, blob, build.err = c.store.buildSnapshot(ctx)
+		if snap == nil {
+			snap, blob, err = c.store.buildSnapshot(ctx)
 		}
 		c.mu.Lock()
-		c.pending = nil
-		if build.err != nil {
+		c.building, build.err = nil, err
+		if err != nil {
 			c.failures++
 			c.retryAt = time.Now().Add(min(firstBackoff<<min(c.failures-1, 4), maxBackoff))
-			c.logger.Warn("Inspection refresh failed", "error", build.err)
+			c.logger.Warn("Inspection refresh failed", "error", err)
 		} else {
 			c.failures, c.retryAt = 0, time.Time{}
-			c.current = build.snap
+			c.current = snap
+			if snap.generation != c.generation {
+				// The source moved during the build. Only a new check can tell which is newer.
+				c.checkedAt = time.Time{}
+			}
 		}
 		c.mu.Unlock()
 		close(build.done)
 		if blob != nil {
-			c.publish(request, build.snap, blob)
+			c.publish(request, snap, blob)
 		}
 		// Return the replaced snapshot and build buffers now instead of holding them resident.
 		debug.FreeOSMemory()
@@ -374,33 +402,24 @@ func (s *store) buildSnapshot(ctx context.Context) (*snapshot, []byte, error) {
 	return snap, blob, nil
 }
 
-func (s *store) readSummaries(ctx context.Context) (string, []sourceRow, error) {
-	if s.pool == nil {
-		return "", nil, errors.New("source unavailable")
-	}
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
-	if err != nil {
-		return "", nil, err
-	}
-	defer tx.Rollback(context.Background())
-	current, err := generation(ctx, tx)
-	if err != nil {
-		return "", nil, err
-	}
-	queryCtx, cancel := context.WithTimeout(ctx, queryTimeout)
-	defer cancel()
-	rows, err := tx.Query(queryCtx, latestSQL("", "", ""))
-	if err != nil {
-		return "", nil, err
-	}
-	result, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (sourceRow, error) {
-		var r sourceRow
-		return r, row.Scan(r.targets()...)
+func (s *store) readSummaries(ctx context.Context) (current string, result []sourceRow, err error) {
+	err = s.read(ctx, func(tx pgx.Tx) error {
+		if current, err = generation(ctx, tx); err != nil {
+			return err
+		}
+		queryCtx, cancel := context.WithTimeout(ctx, queryTimeout)
+		defer cancel()
+		rows, err := tx.Query(queryCtx, latestSQL("", "", ""))
+		if err != nil {
+			return err
+		}
+		result, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (sourceRow, error) {
+			var r sourceRow
+			return r, row.Scan(r.targets()...)
+		})
+		return err
 	})
-	if err != nil {
-		return "", nil, err
-	}
-	return current, result, tx.Commit(ctx)
+	return current, result, err
 }
 
 // The canonical form is one JSON summary per line; its digest is the snapshot version.

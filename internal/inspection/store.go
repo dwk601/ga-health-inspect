@@ -53,6 +53,14 @@ func newStore(logger *slog.Logger) *store {
 	return &store{pool}
 }
 
+// read runs all queries of fn against one source snapshot on one connection.
+func (s *store) read(ctx context.Context, fn func(pgx.Tx) error) error {
+	if s.pool == nil {
+		return errors.New("source unavailable")
+	}
+	return pgx.BeginTxFunc(ctx, s.pool, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, fn)
+}
+
 const generationSQL = `SELECT max(finished) FROM public.etl_runs WHERE status IN ('exhausted', 'caught_up')`
 
 func generation(ctx context.Context, q interface {
@@ -221,12 +229,18 @@ func (s *store) search(ctx context.Context, filters searchFilters) ([]facility, 
 var lookupSQL = latestSQL(`, f.phone, f.permit_number`, ` AND facility_id = ANY($1)`, `
 WHERE f.source_id = ANY($1)`)
 
-// lookup returns the known facilities in the order of ids.
 func (s *store) lookup(ctx context.Context, ids []string) ([]facility, error) {
 	if s.pool == nil {
 		return nil, errors.New("source unavailable")
 	}
-	rows, err := s.pool.Query(ctx, lookupSQL, ids)
+	return lookup(ctx, s.pool, ids)
+}
+
+// lookup returns the known facilities in the order of ids.
+func lookup(ctx context.Context, q interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}, ids []string) ([]facility, error) {
+	rows, err := q.Query(ctx, lookupSQL, ids)
 	if err != nil {
 		return nil, err
 	}
@@ -292,11 +306,16 @@ const inspectionsSQL = `SELECT data FROM (
  FROM public.gnr_inspections g WHERE g.facility_id=$1
 ) history ORDER BY day DESC NULLS LAST, lpad(sort_id, 40, '0') DESC LIMIT 500`
 
-func (s *store) detail(ctx context.Context, id string) (*detailResult, error) {
-	if s.pool == nil {
-		return nil, errors.New("source unavailable")
-	}
-	found, err := s.lookup(ctx, []string{id})
+func (s *store) detail(ctx context.Context, id string) (result *detailResult, err error) {
+	err = s.read(ctx, func(tx pgx.Tx) error {
+		result, err = detail(ctx, tx, id)
+		return err
+	})
+	return result, err
+}
+
+func detail(ctx context.Context, tx pgx.Tx, id string) (*detailResult, error) {
+	found, err := lookup(ctx, tx, []string{id})
 	if err != nil {
 		return nil, err
 	}
@@ -304,7 +323,7 @@ func (s *store) detail(ctx context.Context, id string) (*detailResult, error) {
 		return nil, pgx.ErrNoRows
 	}
 	f := found[0]
-	rows, err := s.pool.Query(ctx, inspectionsSQL, id)
+	rows, err := tx.Query(ctx, inspectionsSQL, id)
 	if err != nil {
 		return nil, err
 	}

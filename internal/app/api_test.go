@@ -979,6 +979,201 @@ INSERT INTO public.etl_runs(started,finished,status,options,next_page) VALUES (n
 			t.Fatalf("old page: %d %s", code, body)
 		}
 	})
+	t.Run("concurrent source changes", func(t *testing.T) {
+		const appName = "concurrent-source-changes"
+		t.Setenv("APP_ENV", os.Getenv("APP_ENV")+"-concurrent")
+		t.Setenv("DATABASE_URL", database+"&application_name="+appName)
+		t.Setenv("REDIS_URL", redisURL)
+		server, _ := startTestServer(t)
+		exec := func(sql string) {
+			t.Helper()
+			if _, err := admin.Exec(ctx, sql); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Cleanup(func() {
+			exec(`DELETE FROM public.etl_runs WHERE finished >= '2110-01-01'; UPDATE public.inspections SET score=92, report_fields=NULL WHERE facility_id='pin' AND source_id=2`)
+		})
+		generation := func(year int) string {
+			return fmt.Sprintf(`INSERT INTO public.etl_runs(started,finished,status,options,next_page) VALUES (now(), '%d-01-01Z', 'caught_up', '{}', 1)`, year)
+		}
+		// Each transaction needs its own connection so it can hold or queue for a lock.
+		begin := func() pgx.Tx {
+			t.Helper()
+			conn, err := pgx.Connect(ctx, adminURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { conn.Close(ctx) })
+			tx, err := conn.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return tx
+		}
+		in := func(tx pgx.Tx, sql string) {
+			t.Helper()
+			if _, err := tx.Exec(ctx, sql); err != nil {
+				t.Fatal(err)
+			}
+		}
+		commit := func(tx pgx.Tx) {
+			t.Helper()
+			if err := tx.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+		activity := func(condition string) (count int) {
+			t.Helper()
+			if err := admin.QueryRow(ctx, `SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE `+condition).Scan(&count); err != nil {
+				t.Fatal(err)
+			}
+			return count
+		}
+		await := func(condition string) {
+			t.Helper()
+			for deadline := time.Now().Add(2 * time.Second); activity(condition) == 0; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatalf("timed out waiting for %s", condition)
+				}
+			}
+		}
+		const fromServer = `application_name = '` + appName + `' AND `
+		type reply struct {
+			code              int
+			stale             bool
+			generation, built string
+			err               error
+		}
+		send := func(ctx context.Context, points bool) <-chan reply {
+			done := make(chan reply, 1)
+			go func() {
+				method, path := http.MethodPost, "/api/inspect/browse"
+				if points {
+					method, path = http.MethodGet, "/api/inspect/points"
+				}
+				req, err := http.NewRequestWithContext(ctx, method, server.URL+path, strings.NewReader(`{"filters":{}}`))
+				if err != nil {
+					done <- reply{err: err}
+					return
+				}
+				req.Header.Set("Content-Type", "application/json")
+				res, err := http.DefaultClient.Do(req)
+				if err != nil {
+					done <- reply{err: err}
+					return
+				}
+				defer res.Body.Close()
+				var body struct {
+					Generation  string `json:"generation"`
+					GeneratedAt string `json:"generatedAt"`
+					Stale       bool   `json:"stale"`
+				}
+				err = json.NewDecoder(res.Body).Decode(&body)
+				done <- reply{res.StatusCode, body.Stale || res.Header.Get("X-Inspection-Stale") != "", body.Generation, body.GeneratedAt, err}
+			}()
+			return done
+		}
+		fresh := func(name string, r reply, year int) {
+			t.Helper()
+			if r.err != nil || r.code != 200 || r.stale || !strings.HasPrefix(r.generation, fmt.Sprint(year)) {
+				t.Errorf("%s: want fresh generation %d, got %+v", name, year, r)
+			}
+		}
+
+		// Cold requests share one generation check, which outlives the client that started it.
+		// The queued lock then lets a new generation land between that check and the build.
+		exec(generation(2110))
+		held, queued := begin(), begin()
+		in(held, `LOCK TABLE public.etl_runs IN ACCESS EXCLUSIVE MODE`)
+		leaderCtx, cancelLeader := context.WithCancel(ctx)
+		defer cancelLeader()
+		leader := send(leaderCtx, false)
+		await(fromServer + `wait_event_type = 'Lock'`)
+		waiters := []<-chan reply{send(ctx, false), send(ctx, false), send(ctx, false), send(ctx, false)}
+		time.Sleep(50 * time.Millisecond)
+		cancelLeader()
+		<-leader
+		landed := make(chan error, 1)
+		go func() {
+			_, err := queued.Exec(ctx, `LOCK TABLE public.etl_runs IN ACCESS EXCLUSIVE MODE; `+generation(2111))
+			if err == nil {
+				err = queued.Commit(ctx)
+			}
+			landed <- err
+		}()
+		await(`query LIKE 'LOCK TABLE public.etl_runs%' AND wait_event_type = 'Lock'`)
+		commit(held)
+		if err := <-landed; err != nil {
+			t.Fatal(err)
+		}
+		built := map[string]bool{}
+		for i, waiter := range waiters {
+			r := <-waiter
+			fresh(fmt.Sprintf("cold waiter %d", i), r, 2111)
+			built[r.built] = true
+		}
+		for i := range 3 {
+			r := <-send(ctx, false)
+			fresh(fmt.Sprintf("repeat %d", i), r, 2111)
+			built[r.built] = true
+		}
+		if len(built) != 1 {
+			t.Errorf("unchanged generation was built %d times", len(built))
+		}
+		if opened := activity(fromServer + `true`); opened > 2 {
+			t.Errorf("cold requests took %d source connections", opened)
+		}
+
+		// A generation observed while an older build runs must not be answered with that build.
+		held = begin()
+		in(held, `LOCK TABLE public.facilities IN ACCESS EXCLUSIVE MODE`)
+		exec(generation(2112))
+		early := send(ctx, true)
+		await(fromServer + `wait_event_type = 'Lock'`)
+		exec(generation(2113))
+		var since string
+		if err := admin.QueryRow(ctx, `SELECT clock_timestamp()::text`).Scan(&since); err != nil {
+			t.Fatal(err)
+		}
+		late := send(ctx, true)
+		await(fromServer + `state = 'idle' AND query LIKE 'SELECT max(finished)%' AND query_start > '` + since + `'`)
+		commit(held)
+		fresh("joined build", <-late, 2113)
+		fresh("superseded build", <-early, 2113)
+
+		// The facility summary and its history come from one source snapshot.
+		held = begin()
+		in(held, `LOCK TABLE public.violations IN ACCESS EXCLUSIVE MODE`)
+		detail := make(chan []byte, 1)
+		go func() {
+			res, err := http.Get(server.URL + "/api/inspect/facilities/pin")
+			if err != nil {
+				detail <- nil
+				return
+			}
+			defer res.Body.Close()
+			body, _ := io.ReadAll(res.Body)
+			detail <- body
+		}()
+		await(fromServer + `wait_event_type = 'Lock'`)
+		in(held, `UPDATE public.inspections SET score=63, report_fields='{"grade":"C"}' WHERE facility_id='pin' AND source_id=2`)
+		commit(held)
+		var live struct {
+			Facility struct {
+				Score  float64 `json:"lastInspectionScore"`
+				Latest string  `json:"latestInspectionId"`
+			} `json:"facility"`
+			Inspections []struct {
+				ID    string  `json:"id"`
+				Score float64 `json:"score"`
+			} `json:"inspections"`
+		}
+		body := <-detail
+		if err := json.Unmarshal(body, &live); err != nil || len(live.Inspections) == 0 || live.Inspections[0].ID != live.Facility.Latest || live.Inspections[0].Score != live.Facility.Score {
+			t.Errorf("detail mixes source snapshots: %s", body)
+		}
+	})
 	for _, db := range []string{adminURL, adminURL + "&role=ga_inspect_reader"} {
 		super, _ := start(db, "")
 		code, _, _ = request(super, "/api/inspect/search", nil)
