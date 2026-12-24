@@ -18,7 +18,7 @@ export function TopBar({ savedCount, savedOpen, theme, user, authOpen, onHome, o
   const signOutLabel = `Sign out ${user?.name ?? ''}`.trim()
   return <div className="brand-bar">
     <h1><a href="/" onClick={event => { event.preventDefault(); onHome() }}>GA Inspect</a></h1>
-    <span className="byline">by gongu</span>
+    <span className="brand-byline">by gongu</span>
     <nav aria-label="Tools">
       <button type="button" id="saved-toggle" className="icon-action" aria-expanded={savedOpen} aria-label={`Saved places, ${savedCount}`} title="Saved places" onClick={onSaved}>
         <Bookmark size={20} aria-hidden />

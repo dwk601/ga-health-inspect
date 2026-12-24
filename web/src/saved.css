@@ -67,7 +67,7 @@
 }
 
 @media (min-width: 761px) {
-  .workspace:has(.place-detail .ai-usage) .compare .ai-usage { display: none; }
+  .app:has(.place-detail .ai-usage) .compare .ai-usage { display: none; }
 }
 
 /* Rows become cards on phones and in the narrow tray beside the list. */

@@ -54,6 +54,16 @@ export function useWorkspace(saved: SavedStore) {
     return () => removeEventListener('popstate', restore)
   }, [])
 
+  // Keeps the saved ticks on the visitor's own selection, never on one that only came from a link.
+  // Keyed on ids alone, so two open tabs cannot keep rewriting each other's ticks.
+  const savedIds = JSON.stringify(saved.entries.map(entry => entry.id))
+  useEffect(() => {
+    if (!compareChanged) return
+    for (const entry of saved.entries) {
+      if (entry.cmp !== compareIds.includes(entry.id)) saved.update(entry.id, { cmp: compareIds.includes(entry.id) })
+    }
+  }, [compareChanged, compareIds, savedIds])
+
   const navigate = useCallback((change: Partial<Route>, mode: 'push' | 'replace') => {
     const current = readRoute()
     const next = { ...current, ...change }
@@ -80,9 +90,6 @@ export function useWorkspace(saved: SavedStore) {
   function updateCompare(ids: string[]) {
     setCompareChanged(true)
     setCompareIds(ids)
-    for (const entry of saved.entries) {
-      if (entry.cmp !== ids.includes(entry.id)) saved.update(entry.id, { cmp: ids.includes(entry.id) })
-    }
     if (readRoute().panel === 'compare') navigate({ compare: ids, panel: ids.length >= 2 ? 'compare' : 'saved' }, 'replace')
   }
 
