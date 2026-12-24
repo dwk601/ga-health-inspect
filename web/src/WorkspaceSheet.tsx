@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { createPortal, flushSync } from 'react-dom'
+import { bindLayer } from '@ui-sdk/core'
 import { Drawer, DrawerContent, DrawerHandle, DrawerTitle } from '@ui-sdk/react/drawer'
 
 export type Snap = 'low' | 'mid' | 'full'
@@ -31,17 +32,22 @@ const handleLabels: Record<Snap, string> = { low: 'Panel collapsed. Expand', mid
  * The panels live in one element that moves between the desktop grid and the phone sheet,
  * so crossing the breakpoint keeps their state.
  */
-export function WorkspaceSheet({ phone, top, snap, heights, onSnap, children }: {
+export function WorkspaceSheet({ phone, top, snap, heights, onSnap, onEscape, children }: {
   phone: boolean
   /** The panel the phone sheet shows. */
   top: string
   snap: Snap
   heights: Record<Snap, number>
   onSnap: (snap: Snap) => void
+  onEscape: () => void
   children: ReactNode
 }) {
   const [panels] = useState(() => Object.assign(document.createElement('div'), { className: 'panels' }))
   const attach = useCallback((slot: HTMLDivElement | null) => { slot?.append(panels) }, [panels])
+  const escape = useRef(onEscape)
+  escape.current = onEscape
+  // The drawer takes every Escape but never closes, so the panels sit above it as a layer of their own.
+  useEffect(() => phone ? bindLayer(panels, { onDismiss: reason => { if (reason === 'escape-key') escape.current() } }) : undefined, [phone, panels])
   // Set while rendering: a panel focuses its heading as it mounts, and hidden elements refuse focus.
   panels.dataset.top = top
   // The drawer restarts its settle when it sees a new list of points.

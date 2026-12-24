@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { ErrorEvent as MapErrorEvent } from 'maplibre-gl'
 import { Maximize, Minus, Plus } from 'lucide-react'
 import { Map, MapMarker, MarkerContent, useMap } from '@/components/ui/map'
@@ -39,19 +39,17 @@ class MapErrorBoundary extends Component<{ children: ReactNode; onRetry: () => v
   render() { return this.state.failed ? <MapFailure onRetry={this.props.onRetry} /> : this.props.children }
 }
 
-function MapLoadMonitor({ onLoaded, onFailure }: { onLoaded: () => void; onFailure: () => void }) {
-  const { map } = useMap()
+function MapLoadMonitor({ onReady, onFailure }: { onReady: (ready: boolean) => void; onFailure: () => void }) {
+  const { map, isLoaded } = useMap()
+  useEffect(() => onReady(isLoaded), [isLoaded, onReady])
   useEffect(() => {
     if (!map) return
-    const onStyleLoad = () => onLoaded()
     const onError = (event: MapErrorEvent) => { if (/worker/i.test(event.error.message)) onFailure() }
-    map.on('style.load', onStyleLoad)
     map.on('error', onError)
-    if (map.getStyle()?.layers) onLoaded()
     map.getCanvas().addEventListener('webglcontextlost', onFailure)
     map.getCanvas().setAttribute('aria-label', 'Map. Arrow keys pan, plus and minus zoom, zero shows the whole state. Every place on the map is also in the results list.')
-    return () => { map.off('style.load', onStyleLoad); map.off('error', onError); map.getCanvas().removeEventListener('webglcontextlost', onFailure) }
-  }, [map, onLoaded, onFailure])
+    return () => { map.off('error', onError); map.getCanvas().removeEventListener('webglcontextlost', onFailure) }
+  }, [map, onFailure])
   return null
 }
 
@@ -177,22 +175,26 @@ export function MapView({ points, selected, hovered, origin, fit, bottomInset, t
   onShowAll: () => void
 }) {
   const [failed, setFailed] = useState(false)
-  const [loaded, setLoaded] = useState(false)
+  const [ready, setReady] = useState(false)
   const [attempt, setAttempt] = useState(0)
   const region = useRef<HTMLDivElement>(null)
-  const onLoaded = useCallback(() => setLoaded(true), [])
   const onFailure = useCallback(() => setFailed(true), [])
-  const retry = () => { region.current?.focus(); setLoaded(false); setFailed(false); setAttempt(value => value + 1) }
+  const retry = () => { region.current?.focus(); setReady(false); setFailed(false); setAttempt(value => value + 1) }
   useEffect(() => {
-    if (loaded) return
-    const timer = window.setTimeout(() => setFailed(true), LOAD_TIMEOUT_MS)
-    return () => window.clearTimeout(timer)
-  }, [loaded, attempt])
-  // Escape belongs to the panels, not the map.
-  const keepEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') event.preventDefault() }
-  return <div ref={region} className="map-area" tabIndex={-1} onKeyDown={keepEscape}>
+    if (ready) return
+    let timer: number | undefined
+    // A map in a hidden tab draws nothing, so it cannot finish loading there.
+    const watch = () => {
+      window.clearTimeout(timer)
+      if (!document.hidden) timer = window.setTimeout(() => setFailed(true), LOAD_TIMEOUT_MS)
+    }
+    watch()
+    document.addEventListener('visibilitychange', watch)
+    return () => { window.clearTimeout(timer); document.removeEventListener('visibilitychange', watch) }
+  }, [ready, attempt])
+  return <div ref={region} className="map-area" tabIndex={-1}>
     <MapErrorBoundary key={attempt} onRetry={retry}>{failed ? <MapFailure onRetry={retry} /> : <Map bounds={georgiaBounds} fitBoundsOptions={{ padding: 20 }} theme={theme} transformRequest={transformRequest} dragRotate={false} pitchWithRotate={false}>
-      <MapLoadMonitor onLoaded={onLoaded} onFailure={onFailure} />
+      <MapLoadMonitor onReady={setReady} onFailure={onFailure} />
       <AreaMovement onArea={onArea} bottomInset={bottomInset} cancelKey={cancelKey} />
       <FitView fit={fit} bottomInset={bottomInset} selected={selected} />
       <PlaceLayers points={points} selected={selected} hovered={hovered} onSelect={onSelect} onHover={onHover} />

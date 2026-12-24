@@ -1,14 +1,9 @@
 import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { useState } from 'react'
-import { expect, test, vi } from 'vitest'
-import { Toast, ToastAction, ToastRegion, ToastTitle } from '@ui-sdk/react/toast'
-import { AIUsageProvider } from './AIUsage'
-import { FacilityCompare } from './FacilityCompare'
-import { FacilityDetail } from './FacilityDetail'
-import { SavedPlaces } from './SavedPlaces'
-import type { Detail } from './types'
-import { useSaved } from './useSaved'
+import { beforeEach, expect, test, vi } from 'vitest'
+import { lookupFacilities } from './api'
+import App from './App'
+import type { BrowseResponse, Detail } from './types'
 
 const names = ['Alder Cafe', 'Birch Diner', 'Cedar Grill', 'Dogwood Deli']
 
@@ -20,28 +15,21 @@ function record(placeName: string): Detail {
   }
 }
 
-/** The parts App provides around the panels: which one is open and which places are compared. */
-function Panels({ place }: { place?: string }) {
-  const saved = useSaved(() => {})
-  const [ids, setIds] = useState<string[]>([])
-  const [comparing, setComparing] = useState(false)
-  const comparison = {
-    ids,
-    toggle: (id: string) => setIds(current => current.includes(id) ? current.filter(item => item !== id) : [...current, id]),
-    clear: () => setIds([]),
-  }
-  const nothing = () => {}
-  return <AIUsageProvider userId="" onSignIn={nothing}>
-    {place ? <FacilityDetail id={place} detail={record(place)} error="" missing={false} reload={nothing} onClose={nothing} user={null} onSignIn={nothing} mapped={false} coordinates={null} origin={null} retryMap={null} saved={saved} comparison={comparison} onHelp={nothing} />
-      : comparing ? <FacilityCompare saved={saved} comparison={comparison} onOpen={nothing} onBack={() => setComparing(false)} onClose={nothing} />
-        : <SavedPlaces saved={saved} comparison={comparison} onOpen={nothing} onCompare={() => setComparing(true)} onClose={nothing} />}
-    <ToastRegion>{() => <Toast><ToastTitle /><ToastAction /></Toast>}</ToastRegion>
-  </AIUsageProvider>
+const directory: BrowseResponse = {
+  version: 'v1', generation: 'g1', generatedAt: '2026-05-02T00:00:00Z', asOf: '2026-05-02', stale: false,
+  total: 4, mappedTotal: 0, unfilteredTotal: 4, hiddenByFilters: 0, offset: 0, limit: 40, nextOffset: null,
+  facilities: names.map(name => record(name).facility), facets: { grades: { A: 4, B: 0, C: 0, U: 0 }, counties: ['Bibb'], permits: ['Food Service'] },
+  suggestions: { cities: [], counties: [], places: [] }, mapMask: '',
 }
 
-test('saved places keep notes on this device, compare at most three and share only ids', async () => {
+beforeEach(() => {
+  localStorage.clear()
+  history.replaceState(null, '', '/')
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
   vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
     const path = new URL(String(input), location.origin).pathname
+    if (path === '/api/inspect/browse') return Response.json(directory)
+    if (path === '/api/inspect/points') return Response.json({ generation: 'g1', version: 'v1', points: [], permitChoices: [] })
     if (path === '/api/inspect/facilities/lookup') {
       const { ids } = JSON.parse(String(init?.body)) as { ids: string[] }
       return Response.json({ facilities: ids.map(id => record(id).facility) })
@@ -49,23 +37,25 @@ test('saved places keep notes on this device, compare at most three and share on
     if (path.startsWith('/api/inspect/facilities/')) return Response.json(record(decodeURIComponent(path.split('/').pop()!)))
     return Response.json({ page: 1, perPage: 500, totalPages: 1, totalItems: 0, items: [] })
   }))
+})
+
+const savedPanel = () => within(document.getElementById('tray')!)
+
+test('saved places keep notes on this device, compare at most three and share only ids', async () => {
   const visitor = userEvent.setup()
 
-  const view = render(<Panels place={names[0]} />)
-  for (const name of names) {
-    view.rerender(<Panels place={name} />)
-    await visitor.click(screen.getByRole('button', { name: 'Save' }))
-  }
-  view.rerender(<Panels />)
+  const view = render(<App />)
+  for (const name of names) await visitor.click(await screen.findByRole('button', { name: `Save ${name}` }))
+  await visitor.click(screen.getByRole('button', { name: 'Saved places, 4' }))
   await visitor.selectOptions(await screen.findByRole('combobox', { name: 'Status for Birch Diner' }), 'Avoid')
   await visitor.type(screen.getByRole('textbox', { name: 'Note for Birch Diner' }), 'Secret note')
   view.unmount()
 
-  render(<Panels />)
+  render(<App />)
   for (const name of names.slice(0, 3)) await visitor.click(await screen.findByRole('checkbox', { name: `Compare ${name}` }))
   expect(screen.getByRole<HTMLInputElement>('checkbox', { name: 'Compare Dogwood Deli' }).disabled).toBe(true)
 
-  await visitor.click(screen.getByRole('button', { name: 'Compare 3' }))
+  await visitor.click(savedPanel().getByRole('button', { name: 'Compare 3' }))
   await screen.findByRole('button', { name: 'Cedar Grill' })
   await visitor.click(screen.getByRole('button', { name: 'Copy comparison link' }))
   const link = new URL(await navigator.clipboard.readText())
@@ -79,6 +69,54 @@ test('saved places keep notes on this device, compare at most three and share on
   const restored = await screen.findByRole<HTMLInputElement>('textbox', { name: 'Note for Birch Diner' })
   expect(restored.value).toBe('Secret note')
   expect(screen.getByRole<HTMLSelectElement>('combobox', { name: 'Status for Birch Diner' }).value).toBe('Avoid')
-  const [, , secondRow] = within(screen.getByRole('table')).getAllByRole('row')
+  const [, , secondRow] = savedPanel().getAllByRole('row')
   await waitFor(() => expect(within(secondRow).getByRole('button', { name: /Birch Diner\s*92/ })).toBeTruthy())
+})
+
+test('a shared comparison never changes the places the visitor ticked', async () => {
+  const [alder, birch, cedar, dogwood] = names
+  localStorage.setItem('gai.saved', JSON.stringify(names.map(id => ({ id, status: 'Regular', note: '', cmp: id === cedar || id === dogwood }))))
+  const ticked = () => (JSON.parse(localStorage.getItem('gai.saved')!) as { id: string; cmp: boolean }[]).filter(entry => entry.cmp).map(entry => entry.id)
+  history.replaceState(null, '', `/?compare=${encodeURIComponent(`${alder},${birch},${cedar}`)}`)
+  const visitor = userEvent.setup()
+  render(<App />)
+
+  await visitor.click(await screen.findByRole('button', { name: /^Remove Cedar Grill .* from comparison$/ }))
+  await screen.findByRole('heading', { name: 'Comparing 2 places' })
+  expect(ticked()).toEqual([cedar, dogwood])
+
+  await visitor.click(screen.getByRole('button', { name: 'Close comparison' }))
+  const compareDogwood = await screen.findByRole('button', { name: /^Compare Dogwood Deli/ })
+  expect(compareDogwood.getAttribute('aria-pressed')).toBe('true')
+  await visitor.click(compareDogwood)
+  expect(ticked()).toEqual([cedar])
+
+  history.back()
+  await screen.findByRole('heading', { name: 'Comparing 2 places' })
+  expect(ticked()).toEqual([cedar])
+})
+
+test('a browser that blocks storage still opens and saves for the visit', async () => {
+  vi.stubGlobal('localStorage', undefined)
+  vi.spyOn(window, 'localStorage', 'get').mockImplementation(() => { throw new DOMException('Denied', 'SecurityError') })
+  vi.resetModules()
+  const { default: BlockedApp } = await import('./App')
+  render(<BlockedApp />)
+  await userEvent.click(await screen.findByRole('button', { name: 'Save Alder Cafe' }))
+  expect(await screen.findByText('Saved for this visit only')).toBeTruthy()
+})
+
+test('a long saved list loads in full, a few requests at a time', async () => {
+  const load = fetch
+  let open = 0
+  let most = 0
+  vi.stubGlobal('fetch', async (...request: Parameters<typeof fetch>) => {
+    most = Math.max(most, ++open)
+    await Promise.resolve()
+    return load(...request).finally(() => { open-- })
+  })
+  const ids = Array.from({ length: 2001 }, (_, index) => `place-${index}`)
+  const facilities = await lookupFacilities(ids, new AbortController().signal)
+  expect(facilities.map(facility => facility.id)).toEqual(ids)
+  expect(most).toBeLessThanOrEqual(4)
 })

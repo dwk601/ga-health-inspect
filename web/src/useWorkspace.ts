@@ -6,7 +6,17 @@ import type { BrowseFilters, ComparisonSelection } from './types'
 export type Panel = 'saved' | 'compare' | null
 /** The one panel a phone shows; desktop shows the list, detail and tray side by side. */
 export type TopPanel = 'list' | 'detail' | 'tray'
-type Route = { path: string; selected: string | null; filters: BrowseFilters; compare: string[]; panel: Panel; top: TopPanel }
+type Route = {
+  path: string
+  selected: string | null
+  filters: BrowseFilters
+  /** The places in the open comparison. */
+  compare: string[]
+  /** The comparison was opened from the visitor's own selection, not from a link. */
+  own: boolean
+  panel: Panel
+  top: TopPanel
+}
 
 function selectedFromPath(path: string) {
   const match = path.match(/^\/facilities\/(.+)$/)
@@ -21,10 +31,16 @@ function compareFromSearch(search: string) {
 function readRoute(): Route {
   const selected = selectedFromPath(location.pathname)
   const compare = compareFromSearch(location.search)
-  const stored = (history.state ?? {}) as { panel?: Panel; top?: TopPanel }
+  const stored = (history.state ?? {}) as { panel?: Panel; top?: TopPanel; own?: boolean }
   const panel = compare.length >= 2 ? 'compare' : stored.panel === 'saved' ? 'saved' : null
   const top = stored.top ?? (selected ? 'detail' : panel ? 'tray' : 'list')
-  return { path: location.pathname, selected, filters: filtersFromSearch(location.search), compare, panel, top }
+  return { path: location.pathname, selected, filters: filtersFromSearch(location.search), compare, own: stored.own === true, panel, top }
+}
+
+function withPlace(ids: string[], id: string, included: boolean) {
+  if (included === ids.includes(id)) return ids
+  if (!included) return ids.filter(item => item !== id)
+  return ids.length < COMPARE_LIMIT ? [...ids, id] : ids
 }
 
 function urlFor({ selected, filters, compare, panel }: Route) {
@@ -39,35 +55,28 @@ function urlFor({ selected, filters, compare, panel }: Route) {
 export function useWorkspace(saved: SavedStore) {
   const [route, setRoute] = useState(readRoute)
   const [compareChanged, setCompareChanged] = useState(false)
-  const [compareIds, setCompareIds] = useState(() => {
-    const shared = compareFromSearch(location.search)
-    return shared.length ? shared : saved.entries.filter(entry => entry.cmp).map(entry => entry.id)
-  })
+  const [ownIds, setOwnIds] = useState(() => saved.entries.filter(entry => entry.cmp).map(entry => entry.id))
 
   useEffect(() => {
-    const restore = () => {
-      const next = readRoute()
-      if (next.compare.length) setCompareIds(next.compare)
-      setRoute(next)
-    }
+    const restore = () => setRoute(readRoute())
     addEventListener('popstate', restore)
     return () => removeEventListener('popstate', restore)
   }, [])
 
-  // Keeps the saved ticks on the visitor's own selection, never on one that only came from a link.
+  // Keeps the saved ticks on the visitor's own selection, once they change it.
   // Keyed on ids alone, so two open tabs cannot keep rewriting each other's ticks.
   const savedIds = JSON.stringify(saved.entries.map(entry => entry.id))
   useEffect(() => {
     if (!compareChanged) return
     for (const entry of saved.entries) {
-      if (entry.cmp !== compareIds.includes(entry.id)) saved.update(entry.id, { cmp: compareIds.includes(entry.id) })
+      if (entry.cmp !== ownIds.includes(entry.id)) saved.update(entry.id, { cmp: ownIds.includes(entry.id) })
     }
-  }, [compareChanged, compareIds, savedIds])
+  }, [compareChanged, ownIds, savedIds])
 
   const navigate = useCallback((change: Partial<Route>, mode: 'push' | 'replace') => {
     const current = readRoute()
     const next = { ...current, ...change }
-    const state = { panel: next.panel, top: next.top }
+    const state = { panel: next.panel, top: next.top, own: next.own }
     if (mode === 'push') history.pushState(state, '', urlFor(next))
     else history.replaceState(state, '', urlFor(next))
     setRoute(readRoute())
@@ -81,25 +90,32 @@ export function useWorkspace(saved: SavedStore) {
 
   const closePlace = () => navigate({ selected: null, top: readRoute().panel ? 'tray' : 'list' }, 'push')
 
-  function openPanel(panel: Panel, ids = compareIds) {
+  function openPanel(panel: Panel) {
     const current = readRoute()
     const top = panel ? 'tray' : current.selected ? 'detail' : 'list'
-    navigate({ panel: panel === 'compare' && ids.length < 2 ? 'saved' : panel, compare: ids, top }, current.panel === panel ? 'replace' : 'push')
+    if (current.panel === panel) navigate({ top }, 'replace')
+    else if (panel === 'compare') navigate({ panel: ownIds.length < 2 ? 'saved' : panel, compare: ownIds, own: true, top }, 'push')
+    else navigate({ panel, top }, 'push')
   }
 
-  function updateCompare(ids: string[]) {
+  /** A comparison from a link changes on its own; every other change is to the visitor's selection. */
+  function updateCompare(change: (ids: string[]) => string[]) {
+    const current = readRoute()
+    const open = current.panel === 'compare'
+    if (open) {
+      const compare = change(current.compare)
+      navigate({ compare, panel: compare.length >= 2 ? 'compare' : 'saved' }, 'replace')
+    }
+    if (open && !current.own) return
     setCompareChanged(true)
-    setCompareIds(ids)
-    if (readRoute().panel === 'compare') navigate({ compare: ids, panel: ids.length >= 2 ? 'compare' : 'saved' }, 'replace')
+    setOwnIds(change)
   }
 
+  const ids = route.panel === 'compare' ? route.compare : ownIds
   const comparison: ComparisonSelection = {
-    ids: compareIds,
-    toggle: id => {
-      if (compareIds.includes(id)) updateCompare(compareIds.filter(item => item !== id))
-      else if (compareIds.length < COMPARE_LIMIT) updateCompare([...compareIds, id])
-    },
-    clear: () => updateCompare([]),
+    ids,
+    toggle: id => updateCompare(previous => withPlace(previous, id, !ids.includes(id))),
+    clear: () => updateCompare(() => []),
   }
 
   return {

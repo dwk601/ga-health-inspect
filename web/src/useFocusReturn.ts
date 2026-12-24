@@ -6,7 +6,7 @@ function usable(element: Element | null): element is HTMLElement {
 
 /** Closing a place or the tray returns focus to what opened it, or the nearest stand-in. */
 export function useFocusReturn(selected: string | null, panel: string | null) {
-  const opener = useRef<Element | null>(null)
+  const openers = useRef(new Map<string, Element | null>())
   const previous = useRef({ selected, panel })
 
   useEffect(() => {
@@ -18,11 +18,11 @@ export function useFocusReturn(selected: string | null, panel: string | null) {
     // Wait for the closed panel to leave and the one behind it to show.
     requestAnimationFrame(() => {
       const fallbacks = closedPlace
-        ? [opener.current, document.querySelector(`[data-result="${CSS.escape(before.selected!)}"]`), document.getElementById('search')]
+        ? [openers.current.get(before.selected!) ?? null, document.querySelector(`[data-result="${CSS.escape(before.selected!)}"]`), document.getElementById('search')]
         : [document.getElementById('saved-toggle')]
       fallbacks.find(usable)?.focus()
     })
   }, [selected, panel])
 
-  return () => { opener.current = document.activeElement }
+  return (id: string) => { openers.current.set(id, document.activeElement) }
 }

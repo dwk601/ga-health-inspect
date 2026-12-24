@@ -40,6 +40,7 @@ export function useBrowse(filters: BrowseFilters, scope: BrowseScope) {
   useEffect(() => {
     const controller = new AbortController()
     setFailure(null)
+    setMore({ key, loading: false, error: '' })
     const timer = setTimeout(() => {
       browse(JSON.parse(key) as BrowseRequest, controller.signal).then(page => {
         if (!controller.signal.aborted) setLoaded({ key, page })
@@ -87,35 +88,40 @@ export function useBrowse(filters: BrowseFilters, scope: BrowseScope) {
   }
 }
 
+/** Two attempts, one for each side, before a version mismatch is reported instead of chased. */
+const SYNC_ATTEMPTS = 2
+
 /** Pairs a response with the point snapshot of the same version before applying its mask. */
 function useMapMembership(page: BrowseResponse | null, restart: () => void) {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const [pointsError, setPointsError] = useState('')
-  const [attempt, setAttempt] = useState(0)
-  const fetched = useRef('')
-  const restarts = useRef(0)
+  const request = useRef<AbortController | null>(null)
+  const attempts = useRef(0)
 
-  const load = useCallback((signal: AbortSignal) => getPoints(signal).then(data => {
-    setSnapshot(data)
-    setPointsError('')
-  }).catch(() => {
-    if (!signal.aborted) setPointsError('Map data is unavailable. You can still search the directory.')
-  }), [])
+  const load = useCallback(() => {
+    request.current?.abort()
+    const controller = new AbortController()
+    request.current = controller
+    getPoints(controller.signal).then(data => {
+      if (controller.signal.aborted) return
+      setSnapshot(data)
+      setPointsError('')
+    }).catch(() => {
+      if (!controller.signal.aborted) setPointsError('Map data is unavailable. You can still search the directory.')
+    })
+  }, [])
 
   useEffect(() => {
-    const controller = new AbortController()
-    void load(controller.signal)
-    return () => controller.abort()
-  }, [load, attempt])
+    load()
+    return () => request.current?.abort()
+  }, [load])
 
   useEffect(() => {
     if (!page || !snapshot) return
-    if (page.version === snapshot.version) { restarts.current = 0; return }
-    if (fetched.current !== page.version) {
-      fetched.current = page.version
-      void load(new AbortController().signal)
-    } else if (restarts.current++ === 0) restart()
-    else setPointsError('Map data is changing. Try again shortly.')
+    if (page.version === snapshot.version) { attempts.current = 0; setPointsError(''); return }
+    if (attempts.current++ >= SYNC_ATTEMPTS) setPointsError('Map data is changing. Try again shortly.')
+    else if (snapshot.generatedAt && Date.parse(snapshot.generatedAt) > Date.parse(page.generatedAt)) restart()
+    else load()
   }, [page, snapshot, load, restart])
 
   const coherent = useRef<{ points: Point[]; version: string } | null>(null)
@@ -124,11 +130,20 @@ function useMapMembership(page: BrowseResponse | null, restart: () => void) {
     : null, [page?.version, page?.mapMask, snapshot])
   if (matched) coherent.current = matched
 
+  /** The points endpoint checks the source for newer data at once; a newer snapshot then restarts the directory. */
+  const revalidate = useCallback(() => {
+    attempts.current = 0
+    setPointsError('')
+    load()
+  }, [load])
+
   return {
     snapshot,
     /** Null until a coherent set exists; kept through updates. */
     points: coherent.current?.points ?? null,
+    /** The points shown belong to an older version than the directory. */
+    pointsUpdating: !!page && !matched && !!coherent.current && !pointsError,
     pointsError,
-    retryPoints: () => { fetched.current = ''; restarts.current = 0; setPointsError(''); setAttempt(value => value + 1) },
+    revalidate,
   }
 }

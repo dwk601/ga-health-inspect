@@ -202,6 +202,8 @@
 
 @media (max-width: 1200px) {
   .place-detail, .saved, .compare { --pad: 16px; }
+}
+@media (min-width: 761px) and (max-width: 1200px) {
   .verdict-score { font-size: 68px; }
 }
 @media (max-width: 760px) {
@@ -213,4 +215,7 @@
   .detail-body { padding-top: 18px; }
   .place-detail .detail-help, .ai-explanation [data-slot="collapsible-trigger"] { min-height: 44px; }
   .visit-panel[data-open] { padding-left: 0; }
+}
+@media (max-width: 360px) {
+  .verdict { gap: 14px; }
 }

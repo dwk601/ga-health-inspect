@@ -165,6 +165,8 @@ export function PlaceLayers({ points, selected, hovered, onSelect, onHover }: {
   const { map, isLoaded } = useMap()
   const handlers = useRef({ onSelect, onHover })
   handlers.current = { onSelect, onHover }
+  // Cluster ids last only as long as the data they came from.
+  const expansion = useRef(0)
 
   useEffect(() => {
     if (!map || !isLoaded) return
@@ -208,7 +210,9 @@ export function PlaceLayers({ points, selected, hovered, onSelect, onHover }: {
       const source = map.getSource<GeoJSONSource>(PLACES)
       if (!feature || !source) return
       hide()
-      const zoom = await source.getClusterExpansionZoom(feature.properties.cluster_id)
+      const current = ++expansion.current
+      const zoom = await source.getClusterExpansionZoom(feature.properties.cluster_id).catch(() => null)
+      if (zoom === null || expansion.current !== current) return
       // Marked as the visitor's own movement, so the list follows the zoom.
       map.easeTo({ center: coordinatesOf(feature), zoom, duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 500 }, { user: true })
     }
@@ -220,6 +224,7 @@ export function PlaceLayers({ points, selected, hovered, onSelect, onHover }: {
     map.on('click', marks, openMark)
     map.on('click', CLUSTERS, openCluster)
     return () => {
+      expansion.current++
       hide()
       map.off('mouseenter', marks, hoverMark)
       map.off('mouseenter', CLUSTERS, hoverCluster)
@@ -233,7 +238,9 @@ export function PlaceLayers({ points, selected, hovered, onSelect, onHover }: {
 
   // The selection has its own source, so it stays visible when filtered out and is never counted twice.
   useEffect(() => {
-    if (map && isLoaded) setData(map, PLACES, collection(selected ? points.filter(point => point.id !== selected.id) : points))
+    if (!map || !isLoaded) return
+    expansion.current++
+    setData(map, PLACES, collection(selected ? points.filter(point => point.id !== selected.id) : points))
   }, [map, isLoaded, points, selected?.id])
   useEffect(() => {
     if (map && isLoaded) setData(map, SELECTED, collection(selected ? [selected] : []))

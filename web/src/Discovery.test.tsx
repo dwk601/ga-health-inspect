@@ -79,3 +79,89 @@ test('filters, a suggested county, a place and their removal stay in step with t
   expect(await screen.findByRole('button', { name: /^Birch Diner/ })).toBeTruthy()
   expect(address()).toBe('/')
 })
+
+test('the list and map follow the newest version, and Back undoes one step at a time', async () => {
+  let version = 'v1'
+  let releasePoints = () => {}
+  let holdPoints = false
+  let locate = () => {}
+  const lowered = { ...alder, lastInspectionScore: 63, lastInspectionGrade: 'U' as const }
+  history.replaceState(null, '', '/')
+  vi.stubGlobal('isSecureContext', true)
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  vi.stubGlobal('navigator', Object.assign(Object.create(navigator), { geolocation: {
+    getCurrentPosition: (found: PositionCallback) => { locate = () => found({ coords: { longitude: -84, latitude: 33, accuracy: 10 } } as GeolocationPosition) },
+  } }))
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+    const path = new URL(String(input), location.origin).pathname
+    const generatedAt = version === 'v1' ? '2026-05-02T00:00:00Z' : '2026-05-02T01:00:00Z'
+    if (path === '/api/inspect/browse') {
+      const { filters, offset } = JSON.parse(String(init?.body)) as BrowseRequest
+      if (offset) return new Promise<Response>(() => {})
+      const listed = version === 'v1' ? alder : lowered
+      return Response.json({ ...results(filters.grade ? [listed] : [listed, birch]), version, generatedAt, total: 41, nextOffset: 40 })
+    }
+    if (path === '/api/inspect/points') {
+      const body = { generation: 'g1', version, points: [], permitChoices: [] }
+      if (holdPoints) await new Promise<void>(resolve => { releasePoints = resolve })
+      return Response.json(body, { headers: { 'X-Inspection-Generated-At': generatedAt } })
+    }
+    const id = path.split('/').pop()
+    if (path.startsWith('/api/inspect/facilities/')) return Response.json({ facility: id === 'alder' ? lowered : birch, inspections: [], community: { ratingAverage: null, ratingCount: 0 } })
+    return Response.json({ page: 1, perPage: 500, totalPages: 1, totalItems: 0, items: [] })
+  }))
+  const visitor = userEvent.setup()
+  render(<App />)
+  const gradeA = await screen.findByRole('button', { name: /^Grade A, / })
+  const row = (name: RegExp) => screen.findByRole('button', { name })
+
+  await visitor.click(await screen.findByRole('button', { name: /^Show \d+ more$/ }))
+  await visitor.click(gradeA)
+  await waitFor(() => expect(screen.queryByRole('button', { name: /^Birch Diner/ })).toBeNull())
+  await visitor.click(gradeA)
+  await row(/^Birch Diner/)
+  expect(screen.queryByRole('button', { name: 'Loading…' })).toBeNull()
+
+  version = 'v2'
+  holdPoints = true
+  await visitor.click(await row(/^Alder Cafe, Grade A/))
+  await screen.findByText(/newer record than this list/)
+  await act(async () => releasePoints())
+  const alderRow = await row(/^Alder Cafe, Grade U, score 63/i)
+  await waitFor(() => expect(screen.queryByText(/newer record than this list/)).toBeNull())
+
+  version = 'v3'
+  await visitor.click(gradeA)
+  expect(await screen.findByText(/Updating the map/)).toBeTruthy()
+  await act(async () => releasePoints())
+  await waitFor(() => expect(screen.queryByText(/Updating the map/)).toBeNull())
+  await visitor.click(gradeA)
+
+  await visitor.click(await row(/^Birch Diner/))
+  await screen.findByRole('heading', { name: 'Birch Diner' })
+  history.back()
+  await screen.findByRole('heading', { name: 'Alder Cafe' })
+  await visitor.click(screen.getByRole('button', { name: 'Near me' }))
+  history.back()
+  await waitFor(() => expect(document.activeElement).toBe(alderRow))
+  await act(async () => locate())
+  expect(screen.queryByText(/^Within \d+ miles/)).toBeNull()
+})
+
+test('Escape closes the open place on a phone, wherever focus is', async () => {
+  history.replaceState(null, '', '/facilities/alder')
+  vi.stubGlobal('matchMedia', (query: string) => ({ matches: query.includes('max-width'), addEventListener() {}, removeEventListener() {} }))
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async input => {
+    const path = new URL(String(input), location.origin).pathname
+    if (path === '/api/inspect/browse') return Response.json(responses['|||'])
+    if (path === '/api/inspect/points') return Response.json({ generation: 'g1', version: 'v1', points: [], permitChoices: [] })
+    return Response.json({ facility: alder, inspections: [], community: { ratingAverage: null, ratingCount: 0 } })
+  }))
+  const visitor = userEvent.setup()
+  render(<App />)
+  await screen.findByRole('heading', { name: 'Alder Cafe' })
+  document.getElementById('account')!.focus()
+  await visitor.keyboard('{Escape}')
+  await waitFor(() => expect(screen.queryByRole('heading', { name: 'Alder Cafe' })).toBeNull())
+  expect(location.pathname).toBe('/')
+})

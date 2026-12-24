@@ -30,7 +30,15 @@ export function useNearby() {
     }, { maximumAge: 0, timeout: 10000, enableHighAccuracy: false })
   }, [])
 
-  useEffect(() => () => { sequence.current++ }, [])
+  // Going back or forward leaves the page that asked for the location.
+  useEffect(() => {
+    const cancelPending = () => {
+      sequence.current++
+      setState(current => current.locating ? idle : current)
+    }
+    addEventListener('popstate', cancelPending)
+    return () => { removeEventListener('popstate', cancelPending); sequence.current++ }
+  }, [])
 
   return { ...state, locate, exit }
 }
