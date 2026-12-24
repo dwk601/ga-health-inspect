@@ -1,7 +1,7 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createAgent } from '@ui-sdk/react/agent'
-import { expect, test, vi } from 'vitest'
+import { expect, onTestFinished, test, vi } from 'vitest'
 import App from './App'
 import type { BrowseRequest, BrowseResponse, Facility } from './types'
 
@@ -172,6 +172,61 @@ test('the list and map follow the newest version, and Back undoes one step at a 
   await waitFor(() => expect(document.activeElement).toBe(alderRow))
   await act(async () => locate())
   expect(screen.queryByText(/^Within \d+ miles/)).toBeNull()
+})
+
+test('rows from Show more join only the version they were asked for', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  onTestFinished(() => { vi.useRealTimers() })
+  history.replaceState(null, '', '/')
+  let version = 'v1'
+  const firstPages: Record<string, Partial<BrowseResponse>> = {
+    v1: { facilities: [alder], total: 82, stale: true },
+    v2: { facilities: [{ ...alder, lastInspectionScore: 63, lastInspectionGrade: 'U' }], total: 85 },
+  }
+  const release: Record<string, () => Promise<void>> = {}
+  let firstPageAnswers = 0
+  vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
+  vi.stubGlobal('fetch', vi.fn<typeof fetch>(async (input, init) => {
+    const path = new URL(String(input), location.origin).pathname
+    if (path === '/api/inspect/browse') {
+      const { offset, version: asked } = JSON.parse(String(init?.body)) as BrowseRequest
+      if (!offset) {
+        firstPageAnswers++
+        return Response.json({ ...results([]), ...firstPages[version], version, nextOffset: 40 })
+      }
+      const page = `${asked} ${offset}`
+      await new Promise<void>(resolve => { release[page] = () => act(async () => { resolve(); await vi.advanceTimersByTimeAsync(0) }) })
+      return Response.json({ ...results([place(page, `Row ${page}`)]), version: asked!, total: firstPages[asked!].total, stale: true, offset, nextOffset: offset === 40 ? 80 : null })
+    }
+    if (path === '/api/inspect/points') return Response.json({ generation: 'g1', version, points: [], permitChoices: [] })
+    return Response.json({ page: 1, perPage: 500, totalPages: 1, totalItems: 0, items: [] })
+  }))
+  const visitor = userEvent.setup({ advanceTimers: vi.advanceTimersByTime })
+  const showMore = () => screen.queryByRole<HTMLButtonElement>('button', { name: /^Show \d+ more$/ })
+  const followUp = () => act(() => vi.advanceTimersByTimeAsync(5000))
+  render(<App />)
+  await screen.findByRole('button', { name: /^Alder Cafe, Grade A, score 92/i })
+
+  await visitor.click(showMore()!)
+  version = 'v2'
+  await followUp()
+  const usableAtOnce = showMore()?.disabled === false
+  await release['v1 40']()
+  expect(screen.queryByRole('button', { name: /^Alder Cafe, Grade A, score 92/i })).toBeNull()
+  expect(screen.getByRole('button', { name: /^Alder Cafe, Grade U, score 63/i })).toBeTruthy()
+  expect(screen.getByText('85 places')).toBeTruthy()
+  expect(screen.queryByRole('button', { name: /^Row v1/ })).toBeNull()
+  expect(usableAtOnce).toBe(true)
+
+  await visitor.click(showMore()!)
+  await release['v2 40']()
+  await visitor.click(showMore()!)
+  const answersBefore = firstPageAnswers
+  await followUp()
+  expect(firstPageAnswers).toBe(answersBefore + 1)
+  await release['v2 80']()
+  for (const name of [/^Alder Cafe/, /^Row v2 40/, /^Row v2 80/]) expect(screen.getAllByRole('button', { name })).toHaveLength(1)
+  expect(screen.queryByText(/^Showing records from/)).toBeNull()
 })
 
 test('Escape closes the open place on a phone, wherever focus is', async () => {

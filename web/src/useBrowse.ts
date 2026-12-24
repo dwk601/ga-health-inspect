@@ -42,6 +42,10 @@ function useStaleFollowUp(answer: { stale: boolean } | null, ask: (signal: Abort
 
 type Loaded = { key: string; page: BrowseResponse }
 
+function sameListing(a: BrowseResponse, b: BrowseResponse) {
+  return a.version === b.version && a.asOf === b.asOf
+}
+
 export function useBrowse(filters: BrowseFilters, scope: BrowseScope) {
   const request: BrowseRequest = { filters: validFilters(filters, scope), ...(scope.kind === 'state' ? {} : { scope }) }
   const key = JSON.stringify(request)
@@ -53,20 +57,27 @@ export function useBrowse(filters: BrowseFilters, scope: BrowseScope) {
   const started = useRef(false)
   const refresh = useCallback(() => setAttempt(value => value + 1), [])
 
+  /** Starts the list over, so rows still loading for the page it replaces are cancelled. */
+  const replacePage = useCallback((next: Loaded) => {
+    moreRequest.current?.abort()
+    setMore({ key: next.key, loading: false, error: '' })
+    setLoaded(next)
+  }, [])
+
   useEffect(() => {
     const controller = new AbortController()
     setFailure(null)
     setMore({ key, loading: false, error: '' })
     const timer = setTimeout(() => {
       browse(JSON.parse(key) as BrowseRequest, controller.signal).then(page => {
-        if (!controller.signal.aborted) setLoaded({ key, page })
+        if (!controller.signal.aborted) replacePage({ key, page })
       }).catch(error => {
         if (!controller.signal.aborted) setFailure({ key, message: errorText(error) })
       })
     }, started.current ? DEBOUNCE_MS : 0)
     started.current = true
     return () => { clearTimeout(timer); controller.abort(); moreRequest.current?.abort() }
-  }, [key, attempt])
+  }, [key, attempt, replacePage])
 
   const current = loaded?.key === key ? loaded.page : null
   const error = failure?.key === key ? failure.message : ''
@@ -75,8 +86,10 @@ export function useBrowse(filters: BrowseFilters, scope: BrowseScope) {
   useStaleFollowUp(current, signal => {
     browse(request, signal).then(page => {
       if (signal.aborted || !current) return
-      const unchanged = page.version === current.version && page.asOf === current.asOf
-      setLoaded({ key, page: unchanged ? { ...page, facilities: current.facilities, nextOffset: current.nextOffset } : page })
+      if (!sameListing(page, current)) { replacePage({ key, page }); return }
+      setLoaded(latest => latest?.key === key && sameListing(latest.page, page)
+        ? { key, page: { ...page, facilities: latest.page.facilities, nextOffset: latest.page.nextOffset } }
+        : latest)
     }).catch(() => {})
   })
 
@@ -88,7 +101,12 @@ export function useBrowse(filters: BrowseFilters, scope: BrowseScope) {
     setMore({ key, loading: true, error: '' })
     browse({ ...request, offset: current.nextOffset, version: current.version, asOf: current.asOf }, controller.signal).then(next => {
       if (controller.signal.aborted) return
-      setLoaded({ key, page: { ...next, facilities: [...current.facilities, ...next.facilities] } })
+      setLoaded(latest => {
+        if (latest?.key !== key || !sameListing(latest.page, current) || latest.page.nextOffset !== current.nextOffset) return latest
+        // A follow-up that answered meanwhile knows better whether the data is stale.
+        const newest = latest.page === current ? next : latest.page
+        return { key, page: { ...newest, facilities: [...latest.page.facilities, ...next.facilities], nextOffset: next.nextOffset } }
+      })
       setMore({ key, loading: false, error: '' })
     }).catch(error => {
       if (controller.signal.aborted) return
