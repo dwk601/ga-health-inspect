@@ -14,7 +14,10 @@ export function useDetail(id: string | null) {
     getDetail(id, controller.signal).then(detail => {
       if (!controller.signal.aborted) setLoaded({ id, detail, error: '', missing: false })
     }).catch(error => {
-      if (!controller.signal.aborted) setLoaded({ id, detail: null, error: (error as Error).message, missing: error instanceof ApiError && error.status === 404 })
+      if (controller.signal.aborted) return
+      const missing = error instanceof ApiError && error.status === 404
+      // A failed refresh keeps the record that is already open.
+      setLoaded(previous => previous?.id === id && previous.detail && !missing ? previous : { id, detail: null, error: (error as Error).message, missing })
     })
     return () => controller.abort()
   }, [id, version])

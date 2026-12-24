@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createAgent } from '@ui-sdk/react/agent'
 import { expect, test, vi } from 'vitest'
@@ -86,6 +86,9 @@ test('the list and map follow the newest version, and Back undoes one step at a 
   let holdPoints = false
   let locate = () => {}
   const lowered = { ...alder, lastInspectionScore: 63, lastInspectionGrade: 'U' as const }
+  const raised = { ...alder, lastInspectionScore: 76, lastInspectionGrade: 'C' as const }
+  const listings: Record<string, Facility> = { v1: alder, v2: lowered, v3: raised }
+  let live: Facility = lowered
   history.replaceState(null, '', '/')
   vi.stubGlobal('isSecureContext', true)
   vi.stubGlobal('matchMedia', () => ({ matches: false, addEventListener() {}, removeEventListener() {} }))
@@ -98,7 +101,7 @@ test('the list and map follow the newest version, and Back undoes one step at a 
     if (path === '/api/inspect/browse') {
       const { filters, offset } = JSON.parse(String(init?.body)) as BrowseRequest
       if (offset) return new Promise<Response>(() => {})
-      const listed = version === 'v1' ? alder : lowered
+      const listed = listings[version]
       return Response.json({ ...results(filters.grade ? [listed] : [listed, birch]), version, generatedAt, total: 41, nextOffset: 40 })
     }
     if (path === '/api/inspect/points') {
@@ -107,7 +110,7 @@ test('the list and map follow the newest version, and Back undoes one step at a 
       return Response.json(body, { headers: { 'X-Inspection-Generated-At': generatedAt } })
     }
     const id = path.split('/').pop()
-    if (path.startsWith('/api/inspect/facilities/')) return Response.json({ facility: id === 'alder' ? lowered : birch, inspections: [], community: { ratingAverage: null, ratingCount: 0 } })
+    if (path.startsWith('/api/inspect/facilities/')) return Response.json({ facility: id === 'alder' ? live : birch, inspections: [], community: { ratingAverage: null, ratingCount: 0 } })
     return Response.json({ page: 1, perPage: 500, totalPages: 1, totalItems: 0, items: [] })
   }))
   const visitor = userEvent.setup()
@@ -125,22 +128,30 @@ test('the list and map follow the newest version, and Back undoes one step at a 
   version = 'v2'
   holdPoints = true
   await visitor.click(await row(/^Alder Cafe, Grade A/))
-  await screen.findByText(/newer record than this list/)
+  await screen.findByText(/show different records/)
   await act(async () => releasePoints())
   const alderRow = await row(/^Alder Cafe, Grade U, score 63/i)
-  await waitFor(() => expect(screen.queryByText(/newer record than this list/)).toBeNull())
+  await waitFor(() => expect(screen.queryByText(/show different records/)).toBeNull())
 
   version = 'v3'
+  live = raised
   await visitor.click(gradeA)
   expect(await screen.findByText(/Updating the map/)).toBeTruthy()
   await act(async () => releasePoints())
   await waitFor(() => expect(screen.queryByText(/Updating the map/)).toBeNull())
+  const openPlace = within(screen.getByRole('complementary', { name: 'Place detail' }))
+  await openPlace.findByText(/^Grade C, score 76$/i)
   await visitor.click(gradeA)
 
   await visitor.click(await row(/^Birch Diner/))
   await screen.findByRole('heading', { name: 'Birch Diner' })
+  live = lowered
   history.back()
   await screen.findByRole('heading', { name: 'Alder Cafe' })
+  await screen.findByText(/show different records/)
+  live = raised
+  await visitor.click(screen.getByRole('button', { name: 'Refresh both' }))
+  await waitFor(() => expect(screen.queryByText(/show different records/)).toBeNull())
   await visitor.click(screen.getByRole('button', { name: 'Near me' }))
   history.back()
   await waitFor(() => expect(document.activeElement).toBe(alderRow))

@@ -90,12 +90,9 @@ function toPoint(facility: Facility): Point | null {
   return coordinates ? { id, permitType, coordinates, lastInspectionGrade, lastInspectionScore, scoreStatus } : null
 }
 
-/** The list still shows this place as it was before its latest record changed. */
-function outdated(row: Summary | undefined, live: Facility | undefined) {
-  if (!row || !live) return false
-  const facts = ({ latestInspectionId, lastInspectionDate, lastInspectionScore, lastInspectionGrade, scoreStatus }: Summary) =>
-    JSON.stringify([latestInspectionId, lastInspectionDate, lastInspectionScore, lastInspectionGrade, scoreStatus])
-  return facts(row) !== facts(live)
+/** The facts a list row and an open place both show. */
+function recordOf({ latestInspectionId, lastInspectionDate, lastInspectionScore, lastInspectionGrade, scoreStatus }: Summary) {
+  return JSON.stringify([latestInspectionId, lastInspectionDate, lastInspectionScore, lastInspectionGrade, scoreStatus])
 }
 
 function mapFit(filters: BrowseFilters, area: MapArea | null, origin: ReturnType<typeof useNearby>['origin'], browse: ReturnType<typeof useBrowse>): MapFit | null {
@@ -147,11 +144,25 @@ function Workspace() {
     return (loaded && toPoint(loaded)) ?? browse.snapshot?.points.find(point => point.id === selected) ?? null
   }, [selected, detail.detail, browse.snapshot])
 
-  // Asks once per loaded detail; the list then offers a manual refresh while the source is still behind.
-  const listOutdated = outdated(facilities.find(facility => facility.id === selected), detail.detail?.facility)
+  const row = facilities.find(facility => facility.id === selected)
+  const openRecord = detail.detail && recordOf(detail.detail.facility)
+  const recordsDiffer = !!row && !!openRecord && recordOf(row) !== openRecord
+  // Asks the directory once per record; the list then offers a manual refresh of both.
   useEffect(() => {
-    if (listOutdated) browse.revalidate()
-  }, [listOutdated, detail.detail])
+    if (recordsDiffer) browse.revalidate()
+  }, [recordsDiffer, openRecord])
+
+  const directoryVersion = browse.latest?.version
+  const detailCheckedFor = useRef(directoryVersion)
+  useEffect(() => {
+    if (detailCheckedFor.current && detailCheckedFor.current !== directoryVersion) detail.reload()
+    detailCheckedFor.current = directoryVersion
+  }, [directoryVersion])
+
+  function refreshRecords() {
+    browse.revalidate()
+    detail.reload()
+  }
 
   useEffect(() => {
     if (selected) document.querySelector(`[data-result="${CSS.escape(selected)}"]`)?.scrollIntoView({ block: 'nearest' })
@@ -280,7 +291,7 @@ function Workspace() {
         bottomInset={phone ? Math.min(heights[snap], heights.mid) : 0} theme={theme} cancelKey={`${movement}`}
         onSelect={select} onHover={setHovered} onArea={onArea} onShowAll={leaveScope} />
       <WorkspaceSheet phone={phone} top={top} snap={snap} heights={heights} onSnap={setSnap} onEscape={dismissTop}>
-        <ResultsPanel browse={browse} outdated={listOutdated} scope={scope} filters={filters} facilities={facilities} selected={selected} hovered={hovered} saved={saved} comparison={comparison}
+        <ResultsPanel browse={browse} recordsDiffer={recordsDiffer} onRefreshRecords={refreshRecords} scope={scope} filters={filters} facilities={facilities} selected={selected} hovered={hovered} saved={saved} comparison={comparison}
           nearbyStatus={nearbyStatus} offerCompare={workspace.compareChanged || !!selected && comparison.ids.includes(selected)} filtersOpen={filtersOpen}
           more={<MoreFilters filters={filters} permits={browse.latest?.facets.permits ?? []} radius={radius} nearby={!!nearby.origin}
             onApply={(next, miles) => { setRadius(miles); setFilters(next) }} onIntent={applyIntent}
