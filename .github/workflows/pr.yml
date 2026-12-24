@@ -2,12 +2,15 @@ name: GA Inspect
 
 on:
   pull_request:
+  # Caches saved on master are the only ones a new pull request can reuse.
+  push:
+    branches: [master]
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
