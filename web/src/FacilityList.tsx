@@ -1,5 +1,5 @@
 import type { KeyboardEvent } from 'react'
-import { Bookmark, Columns2 } from 'lucide-react'
+import { Bookmark, Check, Columns2 } from 'lucide-react'
 import { GradeMark } from './GradeMark'
 import { COMPARE_LIMIT, type SavedStore } from './useSaved'
 import { facilityLabel, facilityTitle, officialName } from './facilityName'
@@ -48,7 +48,7 @@ function Row({ facility, selected, hovered, saved, comparison, onSelect, onHover
       <button type="button" className="icon-action" aria-pressed={isSaved} aria-label={`Save ${facilityTitle(facility)}`} title={isSaved ? 'Remove from saved' : 'Save'}
         onClick={() => isSaved ? saved.remove(id) : saved.save(id)}><Bookmark size={18} fill={isSaved ? 'currentColor' : 'none'} aria-hidden /></button>
       <button type="button" className="icon-action" aria-pressed={compared} aria-label={`Compare ${facilityLabel(facility)}`} title="Compare"
-        disabled={!compared && comparison.ids.length >= COMPARE_LIMIT} onClick={() => comparison.toggle(id)}><Columns2 size={18} aria-hidden /></button>
+        disabled={!compared && comparison.ids.length >= COMPARE_LIMIT} onClick={() => comparison.toggle(id)}>{compared ? <Check size={18} aria-hidden /> : <Columns2 size={18} aria-hidden />}</button>
     </span>
   </li>
 }
