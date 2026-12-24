@@ -540,26 +540,30 @@ INSERT INTO public.facilities(source_id,name,address,permit_type,last_inspection
 		}
 		request(server, "/api/health?privacy-control", nil)
 		flushCtx := context.WithValue(ctx, logger.BlockKey, true)
-		if err := inspectionApp.Logger().Handler().(*logger.BatchHandler).WriteAll(flushCtx); err != nil {
-			t.Fatal(err)
-		}
 		var logs []struct {
 			Data string `db:"data"`
 		}
-		if err := inspectionApp.AuxDB().NewQuery(`SELECT data FROM _logs`).All(&logs); err != nil {
-			t.Fatal(err)
-		}
+		// PocketBase logs a request after answering it, so wait for the control entry.
 		control := false
-		for _, log := range logs {
-			if strings.Contains(log.Data, "privacy-control") {
-				control = true
+		for deadline := time.Now().Add(5 * time.Second); !control; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("request log control missing")
 			}
+			if err := inspectionApp.Logger().Handler().(*logger.BatchHandler).WriteAll(flushCtx); err != nil {
+				t.Fatal(err)
+			}
+			logs = nil
+			if err := inspectionApp.AuxDB().NewQuery(`SELECT data FROM _logs`).All(&logs); err != nil {
+				t.Fatal(err)
+			}
+			for _, log := range logs {
+				control = control || strings.Contains(log.Data, "privacy-control")
+			}
+		}
+		for _, log := range logs {
 			if strings.Contains(log.Data, "33.749") || strings.Contains(log.Data, "-84.388") {
 				t.Errorf("device coordinates persisted in request log: %s", log.Data)
 			}
-		}
-		if !control {
-			t.Fatal("request log control missing")
 		}
 	}()
 	if _, err = admin.Exec(ctx, `INSERT INTO public.etl_runs (started,finished,status,options,next_page) VALUES (now(), '2098-01-01', 'failed', '{}', 1)`); err != nil {
