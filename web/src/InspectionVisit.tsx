@@ -2,7 +2,7 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@ui-sdk/react
 import { Check, ChevronDown, ExternalLink, Minus } from 'lucide-react'
 import { GradeMark } from './GradeMark'
 import { InspectionExplanation } from './InspectionExplanation'
-import { describeGrade, describeScore, formatDate, formatScore, formatTime } from './format'
+import { describeGrade, describeScore, formatDate, formatScore, formatTime, letterGrade } from './format'
 import type { Detail, Inspection, Violation } from './types'
 
 export function safeLink(value: string | null) {
@@ -110,7 +110,8 @@ export function InspectionVisit({ facilityId, inspection, open, onOpenChange }: 
 }) {
   const report = safeLink(inspection.printableUrl)
   const times = [formatTime(inspection.timeIn), formatTime(inspection.timeOut)].filter(Boolean).join('–')
-  const visit = [times, inspection.inspector && `Inspector ${inspection.inspector}`].filter(Boolean).join(' · ')
+  const sourceGrade = inspection.grade && !letterGrade(inspection.grade) && `Source grade ${inspection.grade}`
+  const visit = [sourceGrade, times, inspection.inspector && `Inspector ${inspection.inspector}`].filter(Boolean).join(' · ')
   return <li>
     <Collapsible open={open} onOpenChange={onOpenChange}>
       <CollapsibleTrigger id={visitTriggerId(inspection.id)} className="visit-trigger">

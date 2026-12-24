@@ -104,10 +104,10 @@ export type PointSnapshot = {
 export type Snapshot = PointSnapshot & { generatedAt: string | null; stale: boolean }
 
 export type SearchIntent = { name: string; address: string; permit: string; minScore: number | null; maxScore: number | null; sort: '' | 'score-asc' | 'score-desc'; nearby: boolean; radius: number; clarification: string }
-export type MapArea = { bounds: [Coordinates, Coordinates]; center: Coordinates }
+export type MapArea = { bounds: [Coordinates, Coordinates] }
 export type Violation = { sourceKey: string; codeTitle: string | null; regulation: string | null; points: number | null; corrected: boolean | null; repeat: boolean | null; notes: string | null }
 export type Evidence = { source: 'state' | 'gnr'; findingsStatus: 'available' | 'incomplete' | 'unavailable' | 'not_fetched' | 'failed' | 'refresh_failed' | 'pending_refresh'; findingsAttemptedAt: string | null; reportStatus: 'available' | 'refresh_failed' | 'failed' | 'not_fetched' | 'external'; reportAttemptedAt: string | null }
-export type Inspection = { contentHash: string; evidence: Evidence; id: string; inspectionDate: string | null; purpose: string | null; score: number | null; scoreStatus: ScoreStatus; grade: Grade | null; timeIn: string | null; timeOut: string | null; comments: string | null; inspector: string | null; printableUrl: string | null; violations: Violation[] }
+export type Inspection = { contentHash: string; evidence: Evidence; id: string; inspectionDate: string | null; purpose: string | null; score: number | null; scoreStatus: ScoreStatus; /** The source value, which may not be a letter grade. */ grade: string | null; timeIn: string | null; timeOut: string | null; comments: string | null; inspector: string | null; printableUrl: string | null; violations: Violation[] }
 export type Detail = { facility: Facility; inspections: Inspection[]; community: { ratingAverage: number | null; ratingCount: number } }
 export type AIUsage = { enabled: boolean; limit: number; used: number; remaining: number; resetsAt: string }
 export type AISelection = { facilityId: string; inspectionId: string; contentHash: string }

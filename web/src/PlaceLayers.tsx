@@ -212,19 +212,20 @@ export function PlaceLayers({ points, selected, hovered, onSelect, onHover }: {
       // Marked as the visitor's own movement, so the list follows the zoom.
       map.easeTo({ center: coordinatesOf(feature), zoom, duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 500 }, { user: true })
     }
-    map.on('mouseenter', MARKS, hoverMark)
+    const marks = [MARKS, SELECTED]
+    map.on('mouseenter', marks, hoverMark)
     map.on('mouseenter', CLUSTERS, hoverCluster)
-    map.on('mouseleave', MARKS, hide)
+    map.on('mouseleave', marks, hide)
     map.on('mouseleave', CLUSTERS, hide)
-    map.on('click', MARKS, openMark)
+    map.on('click', marks, openMark)
     map.on('click', CLUSTERS, openCluster)
     return () => {
       hide()
-      map.off('mouseenter', MARKS, hoverMark)
+      map.off('mouseenter', marks, hoverMark)
       map.off('mouseenter', CLUSTERS, hoverCluster)
-      map.off('mouseleave', MARKS, hide)
+      map.off('mouseleave', marks, hide)
       map.off('mouseleave', CLUSTERS, hide)
-      map.off('click', MARKS, openMark)
+      map.off('click', marks, openMark)
       map.off('click', CLUSTERS, openCluster)
       removeLayers(map)
     }

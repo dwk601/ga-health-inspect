@@ -27,7 +27,13 @@ export function describeScore(score: number | null, status: ScoreStatus) {
   return status === 'scored' && score !== null ? `Score ${score}` : 'Score unavailable'
 }
 
-export function describeGrade(grade: Grade | null) {
+/** Only these four source values are grades; anything else gets the neutral mark. */
+export function letterGrade(value: string | null): Grade | null {
+  return value === 'A' || value === 'B' || value === 'C' || value === 'U' ? value : null
+}
+
+export function describeGrade(value: string | null) {
+  const grade = letterGrade(value)
   return grade ? `Grade ${grade}` : 'No grade'
 }
 
@@ -37,6 +43,10 @@ export const placeTypeLabels: Record<PlaceType, string> = {
   lodging: 'Lodging',
   'body-art': 'Body art',
   school: 'School',
+}
+
+export function countyLabel(county: string) {
+  return `${county} County`
 }
 
 export function formatDistance(miles: number) {

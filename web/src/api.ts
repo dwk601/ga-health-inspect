@@ -63,11 +63,6 @@ async function lookupBatch(ids: string[], signal: AbortSignal) {
   if (!response.ok) throw new Error('Place details unavailable')
   return (await response.json() as { facilities: Facility[] }).facilities
 }
-export function cachedFacilities(ids: string[]): Facility[] | null {
-  const now = Date.now()
-  if (ids.some(id => (facilityCache.get(id)?.expires ?? 0) <= now)) return null
-  return ids.flatMap(id => { const facility = facilityCache.get(id)?.facility; return facility ? [facility] : [] })
-}
 /** Drops cached lookups so a retry asks the server again. */
 export function forgetFacilities(ids: string[]) {
   for (const id of ids) facilityCache.delete(id)

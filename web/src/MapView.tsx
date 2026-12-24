@@ -121,8 +121,7 @@ function AreaMovement({ onArea, bottomInset, cancelKey }: { onArea: (area: MapAr
         const visible = clientHeight - latest.current.bottomInset
         if (!clientWidth || visible <= 0) return
         const southWest = map.unproject([0, visible]); const northEast = map.unproject([clientWidth, 0])
-        const center = map.unproject([clientWidth / 2, visible / 2])
-        latest.current.onArea({ bounds: [[southWest.lng, southWest.lat], [northEast.lng, northEast.lat]], center: [center.lng, center.lat] })
+        latest.current.onArea({ bounds: [[southWest.lng, southWest.lat], [northEast.lng, northEast.lat]] })
       }, MOVE_DEBOUNCE_MS)
     }
     map.on('movestart', cancel); map.on('moveend', onMoveEnd)

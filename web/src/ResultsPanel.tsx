@@ -62,7 +62,7 @@ function ScopeNotes({ browse, scope, filters, onLeaveScope }: { browse: Browse; 
   return <>
     {scope.kind !== 'state' && <p className="scope-note">
       {scope.kind === 'nearby' ? `Within ${scope.radius} miles.` : 'Places visible in the map area.'} Distances are straight-line, not travel distances. Places without a map location aren't included.
-      {' '}<button type="button" className="link-button" onClick={onLeaveScope}>All Georgia</button>
+      {' '}<button type="button" className="link-button" onClick={() => { document.getElementById('results')?.focus(); onLeaveScope() }}>All Georgia</button>
     </p>}
     {filters.county && <p className="scope-note">County is based on map location. Places without a map location aren't included.</p>}
     {unmapped > 0 && filterChips(filters).length + (filters.q ? 1 : 0) > 0 && <p className="scope-note">{countLabel(unmapped)} without a map location {unmapped === 1 ? 'is' : 'are'} listed but not on the map.</p>}

@@ -1,5 +1,5 @@
 import type { Grade, ScoreStatus } from './types'
-import { describeGrade } from './format'
+import { describeGrade, letterGrade } from './format'
 
 // A mark loses corners as the grade drops, so a grade never depends on color.
 export const gradeMarkPaths: Record<Grade, string> = {
@@ -10,12 +10,13 @@ export const gradeMarkPaths: Record<Grade, string> = {
 }
 
 /** `decorative` hides the mark when the text beside it already states the grade. */
-export function GradeMark({ grade, status, size = 36, decorative = false }: {
-  grade: Grade | null
+export function GradeMark({ grade: source, status, size = 36, decorative = false }: {
+  grade: string | null
   status?: ScoreStatus
   size?: number
   decorative?: boolean
 }) {
+  const grade = letterGrade(source)
   const label = grade ? describeGrade(grade) : status === 'not_scored' ? 'Not scored' : describeGrade(null)
   return <svg className="grade-mark" data-grade={grade ?? 'none'} width={size} height={size} viewBox="0 0 40 40"
     {...(decorative ? { 'aria-hidden': true } : { role: 'img', 'aria-label': label })} focusable="false">

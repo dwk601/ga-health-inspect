@@ -4,7 +4,7 @@ import { useShortcut } from '@ui-sdk/react/shortcuts'
 import { MapPin, Search, X } from 'lucide-react'
 import { GradeMark } from './GradeMark'
 import { facilityTitle } from './facilityName'
-import { describeGrade } from './format'
+import { countyLabel, describeGrade } from './format'
 import type { BrowseResponse, Summary } from './types'
 
 type Suggestions = BrowseResponse['suggestions']
@@ -36,7 +36,7 @@ function suggestionOptions(suggestions: Suggestions | null, query: string): Opti
 
 function SuggestionRow({ option, query }: { option: Option; query: string }) {
   if (option.kind !== 'place') {
-    const name = option.kind === 'county' ? `${option.name} County` : option.name
+    const name = option.kind === 'county' ? countyLabel(option.name) : option.name
     return <>
       <MapPin className="suggestion-pin" size={20} aria-hidden />
       <span>{highlight(name, query)}<small>{option.kind === 'city' ? 'City' : 'County'}, {option.count} {option.count === 1 ? 'place' : 'places'}</small></span>
@@ -92,7 +92,7 @@ export function SearchBox({ value, suggestions, onChange, onPickPlace, onPickAre
         }} />
       <AutocompleteContent className="popup suggestions" sideOffset={6}>
         <AutocompleteList aria-label="Suggestions">
-          {options.map(option => <AutocompleteItem key={option.key} value={option.key} className="suggestion">
+          {options.map(option => <AutocompleteItem key={option.key} value={option.key} label={option.key} className="suggestion">
             <SuggestionRow option={option} query={value} />
           </AutocompleteItem>)}
         </AutocompleteList>

@@ -19,7 +19,7 @@ function isSnapshotChange(error: unknown) {
   return error instanceof ApiError && error.status === 409
 }
 
-export function matchedPoints(points: Point[], mask: string) {
+function matchedPoints(points: Point[], mask: string) {
   const bytes = atob(mask)
   return points.filter((_, index) => bytes.charCodeAt(index >> 3) & (1 << (index & 7)))
 }
@@ -98,8 +98,8 @@ function useMapMembership(page: BrowseResponse | null, restart: () => void) {
   const load = useCallback((signal: AbortSignal) => getPoints(signal).then(data => {
     setSnapshot(data)
     setPointsError('')
-  }).catch(error => {
-    if (!signal.aborted) setPointsError(errorText(error))
+  }).catch(() => {
+    if (!signal.aborted) setPointsError('Map data is unavailable. You can still search the directory.')
   }), [])
 
   useEffect(() => {

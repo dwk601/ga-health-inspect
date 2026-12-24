@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
-import { createPortal } from 'react-dom'
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { createPortal, flushSync } from 'react-dom'
 import { Drawer, DrawerContent, DrawerHandle, DrawerTitle } from '@ui-sdk/react/drawer'
 
 export type Snap = 'low' | 'mid' | 'full'
@@ -42,12 +42,15 @@ export function WorkspaceSheet({ phone, top, snap, heights, onSnap, children }: 
 }) {
   const [panels] = useState(() => Object.assign(document.createElement('div'), { className: 'panels' }))
   const attach = useCallback((slot: HTMLDivElement | null) => { slot?.append(panels) }, [panels])
-  useEffect(() => { panels.dataset.top = top }, [panels, top])
-  const points = [heights.low, heights.mid, heights.full]
+  // Set while rendering: a panel focuses its heading as it mounts, and hidden elements refuse focus.
+  panels.dataset.top = top
+  // The drawer restarts its settle when it sees a new list of points.
+  const points = useMemo(() => [heights.low, heights.mid, heights.full], [heights])
   return <>
+    {/* A swipe settles on whatever snapPoint holds when onSnapPointChange returns, hence flushSync. */}
     {phone ? <Drawer open modal={false} dismissible={false} closeOnOutsidePress={false} expandOnScroll={false} driver="pointer"
       snapPoints={points} snapPoint={heights[snap]}
-      onSnapPointChange={next => onSnap((['low', 'mid', 'full'] as const)[points.indexOf(next as number)] ?? 'mid')}>
+      onSnapPointChange={next => flushSync(() => onSnap((['low', 'mid', 'full'] as const)[points.indexOf(next as number)] ?? 'mid'))}>
       <DrawerContent className="sheet" initialFocus="none" style={{ height: heights.full, ['--sheet-shown' as string]: `${heights[snap]}px` }}>
         <DrawerTitle className="sr-only">Results and place details</DrawerTitle>
         <DrawerHandle className="grip" aria-label={handleLabels[snap]} />

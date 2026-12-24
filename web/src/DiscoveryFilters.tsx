@@ -3,7 +3,7 @@ import { X } from 'lucide-react'
 import { FilterSelect } from './FilterSelect'
 import { GradeMark } from './GradeMark'
 import { GRADES, SINCE_OPTIONS } from './filterParams'
-import { placeTypeLabels } from './format'
+import { countyLabel, placeTypeLabels } from './format'
 import type { BrowseFilters, BrowseResponse, Grade, PlaceType, SinceDays } from './types'
 
 const ANY = 'any'
@@ -31,7 +31,7 @@ export function DiscoveryFilters({ filters, facets, onChange, onCounty }: {
       })}
     </ToggleGroup>
     <FilterSelect marked label="County" className="county-select" value={filters.county ?? ANY}
-      choices={[{ value: ANY, label: 'County' }, ...counties.map(county => ({ value: county, label: county }))]}
+      choices={[{ value: ANY, label: 'County' }, ...counties.map(county => ({ value: county, label: countyLabel(county) }))]}
       onChange={value => onCounty(value === ANY ? undefined : value)} />
     <FilterSelect marked label="Type of place" value={filters.type ?? ANY} choices={typeChoices}
       onChange={value => onChange({ ...filters, type: value === ANY ? undefined : value as PlaceType })} />
@@ -48,7 +48,7 @@ export function filterChips(filters: BrowseFilters): Chip[] {
   }))
   const add = (key: keyof BrowseFilters, label: string) => chips.push({ key, label, without: { ...filters, [key]: undefined } })
   if (filters.city) add('city', filters.city)
-  if (filters.county) add('county', `${filters.county} County`)
+  if (filters.county) add('county', countyLabel(filters.county))
   if (filters.type) add('type', placeTypeLabels[filters.type])
   if (filters.since) add('since', `Past ${SINCE_OPTIONS[filters.since]}`)
   if (filters.name) add('name', `Name: ${filters.name}`)

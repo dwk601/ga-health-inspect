@@ -40,7 +40,8 @@ export function writeFilters(params: URLSearchParams, filters: BrowseFilters) {
   for (const key of KEYS) {
     const value = filters[key]
     const text = Array.isArray(value) ? GRADES.filter(grade => value.includes(grade)).join('') : String(value ?? '')
+    // Re-added so the address always lists filters in one order.
+    params.delete(key)
     if (text.trim()) params.set(key, text)
-    else params.delete(key)
   }
 }
