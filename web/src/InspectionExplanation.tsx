@@ -39,12 +39,12 @@ function ExplanationSession({ selections, task = 'explain' }: { selections: AISe
   const displayed = language === 'es' && translation ? translation : answer
   return <div className="ai-explanation">
     {task === 'compare' && <p className="muted">Optional AI help sends these public inspection records to the configured AI provider, not your account or device location.</p>}
-    <div className="ai-actions"><button type="button" disabled={busy || !ai.allowed} onClick={() => void explain()}>{busy ? 'Explaining…' : task === 'compare' ? 'Explain differences with AI' : 'Explain findings with AI'}</button>{busy && <button type="button" onClick={cancel}>Cancel</button>}</div>
+    <div className="ai-actions"><button type="button" className="button" disabled={busy || !ai.allowed} onClick={() => void explain()}>{busy ? 'Explaining…' : task === 'compare' ? 'Explain differences with AI' : 'Explain findings with AI'}</button>{busy && <button type="button" className="button" onClick={cancel}>Cancel</button>}</div>
     <p role="status">{error}</p>
     {answer && <>
       <h3>AI explanation</h3>
       <p className="muted">May contain mistakes. Citations identify records, not proof of each claim. This is not an assessment of current safety or a score interpretation.</p>
-      <ToggleGroup className="ai-actions" aria-label="Explanation language" value={[language]} deselectable={false} onValueChange={(value, details) => {
+      <ToggleGroup className="ai-actions ai-language" aria-label="Explanation language" value={[language]} deselectable={false} onValueChange={(value, details) => {
         if (value[0] === 'en') setLanguage('en')
         else if (translation) setLanguage('es')
         else { details.cancel(); void explain('es') }

@@ -7,7 +7,7 @@ const user = { id: 'visitor1', collectionId: 'users', collectionName: 'users', v
 const emptyPage = { page: 1, perPage: 500, totalPages: 1, totalItems: 0, items: [] }
 
 function renderCommunity() {
-  render(<CommunityPanel facilityId="facility1" mapped={false} coordinates={null} origin={null} retryMap={null} user={user} refresh={() => {}} onSignIn={() => {}} />)
+  render(<CommunityPanel facilityId="facility1" average={{ ratingAverage: null, ratingCount: 0 }} mapped={false} coordinates={null} origin={null} retryMap={null} user={user} refresh={() => {}} onSignIn={() => {}} />)
 }
 
 test('removal only deletes the selected comment after confirmation', async () => {
