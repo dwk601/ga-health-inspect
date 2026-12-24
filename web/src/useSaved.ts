@@ -51,8 +51,14 @@ export function useSaved(onViewSaved: () => void): SavedStore {
   const commit = useCallback((next: SavedEntry[]) => {
     current.current = next
     setEntries(next)
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); setVisitOnly(false) }
-    catch { setVisitOnly(true) }
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
+      setVisitOnly(false)
+      return true
+    } catch {
+      setVisitOnly(true)
+      return false
+    }
   }, [])
 
   useEffect(() => {
@@ -69,8 +75,8 @@ export function useSaved(onViewSaved: () => void): SavedStore {
 
   function save(id: string) {
     if (current.current.some(entry => entry.id === id)) return
-    commit([...current.current, { id, status: 'Want to try', note: '', cmp: false }])
-    toast('Saved', { action: { label: 'View saved', onAction: onViewSaved } })
+    const stored = commit([...current.current, { id, status: 'Want to try', note: '', cmp: false }])
+    toast(stored ? 'Saved' : 'Saved for this visit only', { action: { label: 'View saved', onAction: onViewSaved } })
   }
 
   function update(id: string, patch: Partial<Omit<SavedEntry, 'id'>>) {
