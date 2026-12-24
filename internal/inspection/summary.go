@@ -1,6 +1,7 @@
 package inspection
 
 import (
+	"math"
 	"regexp"
 	"slices"
 	"strings"
@@ -113,6 +114,22 @@ func scoreStatus(facilityID string, kind *string, score *float64, letter *string
 		return statusNotScored
 	}
 	return statusScored
+}
+
+// scoreRank sorts ascending with direction 1, descending with -1, and genuine scores first.
+func (s *summary) scoreRank(direction float64) float64 {
+	if s.ScoreStatus != statusScored {
+		return math.Inf(1)
+	}
+	return direction * *s.LastInspectionScore
+}
+
+// scoreWithin reports whether a genuine score meets the given bounds, if any.
+func (s *summary) scoreWithin(lowest, highest *float64) bool {
+	if lowest == nil && highest == nil {
+		return true
+	}
+	return s.ScoreStatus == statusScored && (lowest == nil || *s.LastInspectionScore >= *lowest) && (highest == nil || *s.LastInspectionScore <= *highest)
 }
 
 var bodyArtPermits = []string{"BODY PIERCING", "TATTOOING", "MICROBLADING"}

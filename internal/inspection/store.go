@@ -1,6 +1,7 @@
 package inspection
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -11,7 +12,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -128,106 +129,110 @@ func literalQuery(query string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(query)
 }
 
-func (s *store) search(ctx context.Context, filters searchFilters) ([]facility, error) {
-	query, permit, sorting := filters.Query, filters.Permit, filters.Sort
-	if s.pool == nil {
-		return nil, errors.New("source unavailable")
-	}
-	normalized := normalizedName(query)
-	query = literalQuery(query)
-	order := ""
-	if sorting == "score-asc" {
-		order = "last_inspection_score ASC NULLS LAST, "
-	} else if sorting == "score-desc" {
-		order = "last_inspection_score DESC NULLS LAST, "
-	}
+func (s *store) search(ctx context.Context, filters searchFilters) (result []facility, err error) {
+	err = s.read(ctx, func(tx pgx.Tx) error {
+		result, err = search(ctx, tx, filters)
+		return err
+	})
+	return result, err
+}
+
+func search(ctx context.Context, tx pgx.Tx, filters searchFilters) ([]facility, error) {
+	nearby := len(filters.Origin) == 2
+	byScore := filters.Sort != "" || filters.MinScore != nil || filters.MaxScore != nil
 	nameNorm := `regexp_replace(lower(coalesce(name,'')), '[^a-z0-9]+', '', 'g')`
 	placeNorm := `regexp_replace(lower(split_part(split_part(coalesce(google_places,''), '/maps/place/', 2), '/', 1)), '(%[0-9a-f]{2}|[^a-z0-9%])+', '', 'g')`
 	// Dropped-pin coordinate labels are not place names (see coordinateName), so they are not searchable.
 	searchPlace := `regexp_replace(` + placeNorm + `, '^[nsew]*[0-9][0-9nsew]*$', '')`
-	limit := " LIMIT 100"
-	if len(filters.Origin) == 2 {
-		limit = ""
-	} // Filter spatial candidates before taking the nearest places.
-	rows, err := s.pool.Query(ctx, `SELECT source_id, google_places, last_inspection_score FROM public.facilities WHERE ($1 = '' OR name ILIKE '%' || $1 || '%' ESCAPE E'\\' OR address ILIKE '%' || $1 || '%' ESCAPE E'\\' OR source_id ILIKE '%' || $1 || '%' ESCAPE E'\\' OR ($3 <> '' AND (strpos(`+nameNorm+`, $3) > 0 OR strpos(`+searchPlace+`, $3) > 0))) AND ($2 = '' OR permit_type = $2) AND ($4='' OR name ILIKE '%' || $4 || '%' ESCAPE E'\\' OR ($8<>'' AND strpos(`+searchPlace+`,$8)>0)) AND ($5='' OR address ILIKE '%' || $5 || '%' ESCAPE E'\\') AND ($6::numeric IS NULL OR last_inspection_score >= $6) AND ($7::numeric IS NULL OR last_inspection_score <= $7) ORDER BY `+order+`CASE WHEN $3 = '' THEN 2 WHEN strpos(`+nameNorm+`, $3) = 1 OR strpos(`+searchPlace+`, $3) = 1 THEN 0 WHEN strpos(`+nameNorm+`, $3) > 0 OR strpos(`+searchPlace+`, $3) > 0 THEN 1 ELSE 2 END, name NULLS LAST, source_id`+limit, query, permit, normalized, literalQuery(filters.Name), literalQuery(filters.Address), filters.MinScore, filters.MaxScore, normalizedName(filters.Name))
+	limit, sqlLimit := 100, " LIMIT 100"
+	if nearby {
+		limit = 20
+	}
+	if nearby || byScore {
+		sqlLimit = ""
+	} // Distance and score policy apply below, before taking the first places.
+	rows, err := tx.Query(ctx, `SELECT source_id, google_places FROM public.facilities WHERE ($1 = '' OR name ILIKE '%' || $1 || '%' ESCAPE E'\\' OR address ILIKE '%' || $1 || '%' ESCAPE E'\\' OR source_id ILIKE '%' || $1 || '%' ESCAPE E'\\' OR ($3 <> '' AND (strpos(`+nameNorm+`, $3) > 0 OR strpos(`+searchPlace+`, $3) > 0))) AND ($2 = '' OR permit_type = $2) AND ($4='' OR name ILIKE '%' || $4 || '%' ESCAPE E'\\' OR ($6<>'' AND strpos(`+searchPlace+`,$6)>0)) AND ($5='' OR address ILIKE '%' || $5 || '%' ESCAPE E'\\') ORDER BY CASE WHEN $3 = '' THEN 2 WHEN strpos(`+nameNorm+`, $3) = 1 OR strpos(`+searchPlace+`, $3) = 1 THEN 0 WHEN strpos(`+nameNorm+`, $3) > 0 OR strpos(`+searchPlace+`, $3) > 0 THEN 1 ELSE 2 END, name NULLS LAST, source_id`+sqlLimit, literalQuery(filters.Query), filters.Permit, normalizedName(filters.Query), literalQuery(filters.Name), literalQuery(filters.Address), normalizedName(filters.Name))
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	type match struct {
-		id       string
-		score    *float64
-		distance float64
-	}
-	matches := []match{}
-	for rows.Next() {
-		var m match
-		var placeURL *string
-		if err := rows.Scan(&m.id, &placeURL, &m.score); err != nil {
-			return nil, err
-		}
-		if len(filters.Origin) == 2 {
+	ids, distances := []string{}, map[string]float64{}
+	var id string
+	var placeURL *string
+	if _, err := pgx.ForEachRow(rows, []any{&id, &placeURL}, func() error {
+		if nearby {
 			location := coordinates(placeURL)
 			if location == nil {
-				continue
+				return nil
 			}
-			if m.distance = miles(filters.Origin, location); m.distance > filters.Radius {
-				continue
+			distance := miles(filters.Origin, location)
+			if distance > filters.Radius {
+				return nil
 			}
+			distances[id] = distance
 		}
-		matches = append(matches, m)
-	}
-	if err := rows.Err(); err != nil {
+		ids = append(ids, id)
+		return nil
+	}); err != nil {
 		return nil, err
 	}
-	if len(filters.Origin) == 2 {
-		sort.SliceStable(matches, func(i, j int) bool {
-			a, b := matches[i], matches[j]
-			if sorting != "" {
-				x, y := a.score, b.score
-				if x == nil && y != nil {
-					return false
-				}
-				if x != nil && y == nil {
-					return true
-				}
-				if x != nil && y != nil && *x != *y {
-					if sorting == "score-asc" {
-						return *x < *y
-					}
-					return *x > *y
-				}
-			}
-			if a.distance != b.distance {
-				return a.distance < b.distance
-			}
-			return a.id < b.id
+	if nearby {
+		slices.SortFunc(ids, func(a, b string) int {
+			return cmp.Or(cmp.Compare(distances[a], distances[b]), strings.Compare(a, b))
 		})
-		if len(matches) > 20 {
-			matches = matches[:20]
+	}
+	if byScore {
+		if ids, err = rankByScore(ctx, tx, ids, filters); err != nil {
+			return nil, err
 		}
 	}
-	ids := make([]string, len(matches))
-	for i, m := range matches {
-		ids[i] = m.id
-	}
-	result, err := s.lookup(ctx, ids)
+	result, err := lookup(ctx, tx, ids[:min(limit, len(ids))])
 	if err != nil {
 		return nil, err
 	}
-	if len(filters.Origin) == 2 {
+	if nearby {
 		for i := range result {
-			if result[i].Coordinates != nil {
-				distance := miles(filters.Origin, result[i].Coordinates)
-				result[i].DistanceMiles = &distance
-			}
+			distance := distances[result[i].ID]
+			result[i].DistanceMiles = &distance
 		}
 	}
 	return result, nil
 }
 
-var lookupSQL = latestSQL(`, f.phone, f.permit_number`, ` AND facility_id = ANY($1)`, `
+// rankByScore applies the score filters and sort, keeping the order of ids between equal scores.
+func rankByScore(ctx context.Context, tx pgx.Tx, ids []string, filters searchFilters) ([]string, error) {
+	direction := 0.0
+	switch filters.Sort {
+	case "score-asc":
+		direction = 1
+	case "score-desc":
+		direction = -1
+	}
+	rows, err := tx.Query(ctx, selectedSQL(""), ids)
+	if err != nil {
+		return nil, err
+	}
+	ranks := make(map[string]float64, len(ids))
+	var row sourceRow
+	if _, err := pgx.ForEachRow(rows, row.targets(), func() error {
+		if s := row.summarize(); s.scoreWithin(filters.MinScore, filters.MaxScore) {
+			ranks[s.ID] = s.scoreRank(direction)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	ids = slices.DeleteFunc(ids, func(id string) bool { _, ok := ranks[id]; return !ok })
+	if filters.Sort != "" {
+		slices.SortStableFunc(ids, func(a, b string) int { return cmp.Compare(ranks[a], ranks[b]) })
+	}
+	return ids, nil
+}
+
+// selectedSQL is latestSQL for the facility IDs in $1.
+func selectedSQL(columns string) string {
+	return latestSQL(columns, ` AND facility_id = ANY($1)`, `
 WHERE f.source_id = ANY($1)`)
+}
 
 func (s *store) lookup(ctx context.Context, ids []string) ([]facility, error) {
 	if s.pool == nil {
@@ -240,7 +245,7 @@ func (s *store) lookup(ctx context.Context, ids []string) ([]facility, error) {
 func lookup(ctx context.Context, q interface {
 	Query(context.Context, string, ...any) (pgx.Rows, error)
 }, ids []string) ([]facility, error) {
-	rows, err := q.Query(ctx, lookupSQL, ids)
+	rows, err := q.Query(ctx, selectedSQL(`, f.phone, f.permit_number`), ids)
 	if err != nil {
 		return nil, err
 	}

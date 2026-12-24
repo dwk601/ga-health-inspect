@@ -150,14 +150,10 @@ func newSnapshot(generation, version string, records []summary) (*snapshot, erro
 		return strings.Compare(text(s.entries[b].LastInspectionDate), text(s.entries[a].LastInspectionDate))
 	})
 	byScore := func(direction float64) []int {
-		rank := func(i int) float64 {
-			if s.entries[i].ScoreStatus != statusScored {
-				return math.Inf(1)
-			}
-			return direction * *s.entries[i].LastInspectionScore
-		}
 		sorted := slices.Clone(order)
-		slices.SortStableFunc(sorted, func(a, b int) int { return cmp.Compare(rank(a), rank(b)) })
+		slices.SortStableFunc(sorted, func(a, b int) int {
+			return cmp.Compare(s.entries[a].scoreRank(direction), s.entries[b].scoreRank(direction))
+		})
 		return sorted
 	}
 	s.scoreAsc, s.scoreDesc = byScore(1), byScore(-1)
@@ -428,8 +424,7 @@ func (p *predicate) failures(e *entry) int {
 		f.Permit != "" && text(e.PermitType) != f.Permit,
 		f.Type != "" && text(e.Type) != f.Type,
 		p.cutoff != "" && (date < p.cutoff || date > p.asOf),
-		(f.MinScore != nil || f.MaxScore != nil) && (e.ScoreStatus != statusScored ||
-			f.MinScore != nil && *e.LastInspectionScore < *f.MinScore || f.MaxScore != nil && *e.LastInspectionScore > *f.MaxScore):
+		!e.scoreWithin(f.MinScore, f.MaxScore):
 		failed |= failOther
 	}
 	return failed

@@ -947,6 +947,34 @@ INSERT INTO public.etl_runs(started,finished,status,options,next_page) VALUES (n
 		if filtered.Total != 1 || filtered.Hidden != 111 || filtered.Facilities[0].ID != "browse-unmapped" || !maps.Equal(filtered.Facets.Grades, map[string]int{"A": 106, "B": 0, "C": 1, "U": 0}) {
 			t.Fatalf("grade and date filters: %+v", filtered)
 		}
+		// The legacy endpoints filter and sort by the score they return, not the older listing score.
+		for _, tc := range []struct{ query, nearby, first string }{
+			{"address=browseville&minScore=91", `{"address":"browseville","minScore":91,"radius":25}`, "browse-tie"},
+			{"address=browseville&sort=score-desc", `{"address":"browseville","sort":"score-desc","radius":25}`, "browse-tie"},
+			{"address=browseville&sort=score-asc", `{"address":"browseville","sort":"score-asc","radius":100}`, "browse-nograde"},
+			{"address=browseville&maxScore=60", `{"address":"browseville","maxScore":60,"radius":25}`, ""},
+		} {
+			for _, nearby := range []bool{false, true} {
+				path, headers, payload := "/api/inspect/search?"+tc.query, map[string]string{}, []string{}
+				want := tc.first
+				if nearby {
+					path, headers["Content-Type"] = "/api/inspect/search/nearby", "application/json"
+					payload = []string{`{"filters":` + tc.nearby + `,"coordinates":[-84.388,33.749]}`}
+				} else if tc.first != "browse-tie" {
+					want = "browse-zero" // Chatham is outside the nearby radius.
+				}
+				code, _, body := request(server, path, headers, payload...)
+				var found struct {
+					Facilities []place `json:"facilities"`
+				}
+				if err := json.Unmarshal(body, &found); code != 200 || err != nil {
+					t.Fatalf("legacy search %s: %d %s", path, code, body)
+				}
+				if got := found.Facilities; want == "" && len(got) != 0 || want != "" && (len(got) == 0 || got[0].ID != want) || strings.Contains(tc.query, "Score=") && len(got) > 1 {
+					t.Errorf("legacy search %s %v: want %q, got %+v", path, payload, want, got)
+				}
+			}
+		}
 		for payload, want := range map[string]int{
 			`null`:                                          400,
 			`{"filters":null}`:                              400,
