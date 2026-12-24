@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { cachedFacilities, lookupFacilities, search } from './api'
 import { distanceMiles, geolocationFailureMessage, type LocationFix } from './geolocation'
-import type { Facility, MapArea, Point, Snapshot, SearchFilters } from './types'
+import type { Coordinates, Facility, MapArea, Point, Snapshot, SearchFilters } from './types'
 
 export type Origin = LocationFix & { sequence: number }
 type Candidate = { point: Point; distance: number }
 export const LIST_LIMIT = 20
+
+export function toPoint(f: Facility, coordinates: Coordinates): Point {
+  return { id: f.id, permitType: f.permitType, coordinates, lastInspectionGrade: f.lastInspectionGrade, lastInspectionScore: f.lastInspectionScore, scoreStatus: f.scoreStatus }
+}
 
 function inBounds(point: Point, area: MapArea) {
   const [[west, south], [east, north]] = area.bounds
@@ -74,7 +78,7 @@ export function useNearby(snapshot: Snapshot | null, permit: string, area: MapAr
     return () => controller.abort()
   }, [active, origin, area, sourceKey, retryVersion, filters, permit, sort])
   const currentSource = source?.key === sourceKey ? source : null
-  const candidates = useMemo<Candidate[]>(() => (currentSource?.facilities ?? []).flatMap(f => f.coordinates ? [{ point: { id: f.id, permitType: f.permitType, coordinates: f.coordinates }, distance: f.distanceMiles ?? 0 }] : []), [currentSource])
+  const candidates = useMemo<Candidate[]>(() => (currentSource?.facilities ?? []).flatMap(f => f.coordinates ? [{ point: toPoint(f, f.coordinates), distance: f.distanceMiles ?? 0 }] : []), [currentSource])
   const areaPoints = useMemo(() => {
     if (!area || !snapshot) return []
     return snapshot.points.filter(p => (!permit || p.permitType === permit) && inBounds(p, area))

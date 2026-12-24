@@ -1,20 +1,19 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { getDetail } from './api'
 import { facilityTitle, facilityLabel } from './facilityName'
 import { formatDate } from './format'
 import { explainable, FindingsStatus, safeLink } from './FacilityDetail'
 import { AIUsageControl } from './AIUsage'
 import { InspectionExplanation } from './InspectionExplanation'
-import type { Detail } from './types'
+import type { Detail, FacilityCompareProps } from './types'
 
 type ComparisonItem = { id: string; detail: Detail | null; error: string }
 
-export function useComparison(ids: string[]) {
+function useComparisonRecords(ids: string[]) {
   const key = JSON.stringify(ids)
   const [version, setVersion] = useState(0)
   const [state, setState] = useState<{ key: string; items: ComparisonItem[] } | null>(null)
   useEffect(() => {
-    if (key === '[]') return
     const controller = new AbortController()
     const selected = JSON.parse(key) as string[]
     // URL parsing and selection both cap this at three unique public records.
@@ -27,22 +26,9 @@ export function useComparison(ids: string[]) {
   return { items: state?.key === key ? state.items : ids.map(id => ({ id, detail: null, error: '' })), retry: () => { setState(null); setVersion(value => value + 1) } }
 }
 
-export function ComparisonTray({ ids, items, names, onRemove, onClear, onView }: {
-  ids: string[]; items: ComparisonItem[]; names: Map<string, string>; onRemove: (id: string) => void; onClear: () => void; onView: () => void
-}) {
-  if (!ids.length) return null
-  return <section className="comparison-tray" aria-label="Selected places for comparison">
-    <h2 id="comparison-selection-title" tabIndex={-1}>Compare places ({ids.length}/3)</h2>
-    <ul role="list">{ids.map((id, index) => {
-      const detail = items.find(item => item.id === id)?.detail
-      const name = detail ? facilityLabel(detail.facility) : names.get(id) || `Place ${index + 1}`
-      return <li key={id}><span>{name}</span><button type="button" aria-label={`Remove ${name} from comparison`} onClick={() => onRemove(id)}>Remove</button></li>
-    })}</ul>
-    <div className="ai-actions">{ids.length >= 2 ? <button type="button" id="comparison-view-action" onClick={onView}>View comparison</button> : <p className="muted">Choose one or two more places from the list or a facility page.</p>}<button type="button" onClick={onClear}>Clear comparison</button>{ids.length >= 2 && <a href={`/?${new URLSearchParams({ compare: ids.join(',') })}`}>Shareable comparison link</a>}</div>
-  </section>
-}
-
-export function FacilityCompare({ items, retry, onRemove, onClear }: { items: ComparisonItem[]; retry: () => void; onRemove: (id: string) => void; onClear: () => void }) {
+export function FacilityCompare({ comparison, onBack, onClose }: FacilityCompareProps) {
+  const { items, retry } = useComparisonRecords(comparison.ids)
+  const focusHeading = useCallback((node: HTMLHeadingElement | null) => node?.focus(), [])
   const loaded = items.every(item => item.detail)
   const selections = items.flatMap(item => {
     const inspection = item.detail?.inspections[0]
@@ -53,15 +39,15 @@ export function FacilityCompare({ items, retry, onRemove, onClear }: { items: Co
     return !!inspection && explainable(inspection)
   })
   return <section className="comparison" aria-labelledby="comparison-title">
-    <header><button type="button" onClick={onClear}>Clear comparison & show map</button><h2 id="comparison-title" tabIndex={-1}>Inspection comparison</h2><p>Latest recorded inspection for each place. Scores may use different permit scales; this is not a ranking or an assessment of current safety.</p></header>
+    <header><button type="button" onClick={onBack}>Back to saved</button><button type="button" onClick={comparison.clear}>Clear comparison</button><button type="button" onClick={onClose}>Close</button><h2 id="comparison-title" tabIndex={-1} ref={focusHeading}>Inspection comparison</h2><p>Latest recorded inspection for each place. Scores may use different permit scales; this is not a ranking or an assessment of current safety.</p></header>
     <div className="comparison-grid">{items.map((item, index) => {
       const detail = item.detail
-      if (!detail) return <article key={item.id}><h3>Place {index + 1}</h3>{item.error ? <><p role="status">{item.error}</p><button type="button" onClick={retry}>Reload records</button><button type="button" onClick={() => onRemove(item.id)}>Remove missing place</button></> : <p>Loading inspection…</p>}</article>
+      if (!detail) return <article key={item.id}><h3>Place {index + 1}</h3>{item.error ? <><p role="status">{item.error}</p><button type="button" onClick={retry}>Reload records</button><button type="button" onClick={() => comparison.toggle(item.id)}>Remove missing place</button></> : <p>Loading inspection…</p>}</article>
       const inspection = detail.inspections[0]
       const report = safeLink(inspection?.printableUrl ?? null)
       return <article key={item.id}>
         <h3>{facilityTitle(detail.facility)}</h3><p className="muted">{detail.facility.address || 'Address unavailable'}</p>
-        <button type="button" onClick={() => onRemove(item.id)} aria-label={`Remove ${facilityLabel(detail.facility)} from comparison`}>Remove</button>
+        <button type="button" onClick={() => comparison.toggle(item.id)} aria-label={`Remove ${facilityLabel(detail.facility)} from comparison`}>Remove</button>
         <dl>
           <div><dt>Permit type</dt><dd>{detail.facility.permitType || 'Unavailable'}</dd></div>
           <div><dt>Inspection score</dt><dd className="comparison-score">{inspection?.score ?? 'Unavailable'}</dd></div>

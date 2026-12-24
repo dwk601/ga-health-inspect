@@ -3,6 +3,79 @@
 @import "tw-animate-css";
 @custom-variant dark (&:where(.dark, .dark *));
 
+/* Shared tokens and controls, also used by detail.css and saved.css. */
+:root {
+  --bg: #f2f4f5;
+  --surface: #fff;
+  --sunk: #f6f7f8;
+  --ink: #14171a;
+  --ink-muted: #59626a;
+  --line: #e1e5e8;
+  --control: #868f97;
+  --edge: #c6ccd1;
+  --selected: #eef1f3;
+  --grade-a: #1b7f4d;
+  --grade-b: #f0b323;
+  --grade-c: #e8741c;
+  --grade-u: #be2430;
+  --on-grade-a: #fff;
+  --on-grade-b: #231800;
+  --on-grade-c: #1f0d00;
+  --on-grade-u: #fff;
+}
+:root.dark {
+  --bg: #0e1011;
+  --surface: #16191b;
+  --sunk: #1b1f21;
+  --ink: #eef1f2;
+  --ink-muted: #a0a9af;
+  --line: #2a2f32;
+  --control: #717b82;
+  --edge: #3f464a;
+  --selected: #23282b;
+  --grade-a: #3dbb78;
+  --grade-b: #f3c04b;
+  --grade-c: #f08b3e;
+  --grade-u: #f0646a;
+  --on-grade-a: #04200f;
+  --on-grade-c: #260f00;
+  --on-grade-u: #260305;
+}
+.button, .icon-action, .link-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 40px;
+  border-radius: 5px;
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+.button { border: 1px solid var(--edge); background: var(--surface); padding: 0 14px; font-weight: 600; }
+.button:hover { border-color: var(--control); }
+.button-primary { border-color: var(--ink); background: var(--ink); color: var(--surface); }
+.icon-action { width: 40px; flex: none; border: 0; background: transparent; padding: 0; }
+.icon-action:hover, .icon-action[aria-pressed="true"] { background: var(--selected); }
+.link-button { min-height: 0; border: 0; background: none; padding: 0; text-decoration: underline; text-underline-offset: 3px; }
+.button:is([aria-disabled="true"], :disabled), .icon-action:is([aria-disabled="true"], :disabled) { opacity: 0.5; cursor: default; }
+@media (max-width: 760px) {
+  .button, .icon-action { min-height: 44px; }
+  .icon-action { width: 44px; }
+}
+.grade-mark { flex: none; }
+.grade-mark text { font-weight: 750; font-size: 22px; }
+.grade-mark[data-grade="A"] path { fill: var(--grade-a); }
+.grade-mark[data-grade="A"] text { fill: var(--on-grade-a); }
+.grade-mark[data-grade="B"] path { fill: var(--grade-b); }
+.grade-mark[data-grade="B"] text { fill: var(--on-grade-b); }
+.grade-mark[data-grade="C"] path { fill: var(--grade-c); }
+.grade-mark[data-grade="C"] text { fill: var(--on-grade-c); }
+.grade-mark[data-grade="U"] path { fill: var(--grade-u); }
+.grade-mark[data-grade="U"] text { fill: var(--on-grade-u); }
+.grade-mark[data-grade="none"] path { fill: var(--surface); stroke: var(--control); stroke-width: 2.5; }
+.grade-mark[data-grade="none"] path + path { stroke: var(--ink-muted); stroke-width: 3; fill: none; }
+
 :root {
   --background: #fff;
   --foreground: #0a0a0a;

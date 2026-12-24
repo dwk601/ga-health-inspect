@@ -7,8 +7,7 @@ import { InspectionExplanation } from './InspectionExplanation'
 import { CommunityPanel } from './CommunityPanel'
 import { formatDate, formatTime } from './format'
 import { facilityTitle, officialName } from './facilityName'
-import type { Detail, Inspection, ComparisonSelection } from './types'
-import type { LocationFix } from './geolocation'
+import type { Detail, Inspection, FacilityDetailProps } from './types'
 
 export function safeLink(value: string | null) {
   try {
@@ -74,29 +73,15 @@ export function FacilityDetail({
   coordinates,
   origin,
   retryMap,
-  nearby,
   onClose,
   onSignIn,
   user,
   detail,
   error,
-  load,
+  reload,
+  saved,
   comparison,
-}: {
-  comparison: ComparisonSelection
-  id: string
-  mapped?: boolean
-  coordinates: [number, number] | null | undefined
-  origin: LocationFix | null
-  retryMap: (() => void) | null
-  nearby: boolean
-  onClose: () => void
-  onSignIn: () => void
-  user: RecordModel | null
-  detail: Detail | null
-  error: string
-  load: () => void
-}) {
+}: FacilityDetailProps) {
   const focusHeading = useCallback((node: HTMLHeadingElement | null) => {
     node?.focus()
   }, [])
@@ -105,12 +90,12 @@ export function FacilityDetail({
     <article className="detail">
       <button className="back" onClick={onClose}>
         <ArrowLeft size={16} aria-hidden />
-        {nearby ? 'Nearby places' : 'All facilities'}
+        All facilities
       </button>
       {error && (
         <div className="notice" role="alert">
           <p>{error}</p>
-          <button onClick={load}>Try again</button>
+          <button onClick={reload}>Try again</button>
         </div>
       )}
       {!detail && !error && <p className="loading">Loading facility…</p>}
@@ -127,6 +112,7 @@ export function FacilityDetail({
                 .join(' · ')}
             </p>
             <Contact facility={facility} />
+            <button type="button" aria-pressed={!!saved.get(id)} onClick={() => saved.get(id) ? saved.remove(id) : saved.save(id)}>{saved.get(id) ? 'Saved' : 'Save'}</button>
             <button type="button" aria-pressed={comparison.ids.includes(id)} disabled={comparison.ids.length >= 3 && !comparison.ids.includes(id)} onClick={() => comparison.toggle(id)}>{comparison.ids.includes(id) ? 'Remove from comparison' : 'Add to comparison'}</button>
             <button className="community-jump" onClick={() => {
               const heading = document.getElementById('community-title')
@@ -235,7 +221,7 @@ export function FacilityDetail({
             origin={origin}
             retryMap={retryMap}
             user={user}
-            refresh={load}
+            refresh={reload}
             onSignIn={onSignIn}
           />
         </>
