@@ -90,6 +90,14 @@ function toPoint(facility: Facility): Point | null {
   return coordinates ? { id, permitType, coordinates, lastInspectionGrade, lastInspectionScore, scoreStatus } : null
 }
 
+/** The list still shows this place as it was before its latest record changed. */
+function outdated(row: Summary | undefined, live: Facility | undefined) {
+  if (!row || !live) return false
+  const facts = ({ latestInspectionId, lastInspectionDate, lastInspectionScore, lastInspectionGrade, scoreStatus }: Summary) =>
+    JSON.stringify([latestInspectionId, lastInspectionDate, lastInspectionScore, lastInspectionGrade, scoreStatus])
+  return facts(row) !== facts(live)
+}
+
 function mapFit(filters: BrowseFilters, area: MapArea | null, origin: ReturnType<typeof useNearby>['origin'], browse: ReturnType<typeof useBrowse>): MapFit | null {
   if (area) return { key: 'area' }
   if (!browse.current) return null
@@ -139,18 +147,11 @@ function Workspace() {
     return (loaded && toPoint(loaded)) ?? browse.snapshot?.points.find(point => point.id === selected) ?? null
   }, [selected, detail.detail, browse.snapshot])
 
-  // A newer visit on the detail means the directory snapshot is behind.
-  const refreshedFor = useRef('')
+  // Asks once per loaded detail; the list then offers a manual refresh while the source is still behind.
+  const listOutdated = outdated(facilities.find(facility => facility.id === selected), detail.detail?.facility)
   useEffect(() => {
-    const facility = detail.detail?.facility
-    const row = facility && facilities.find(item => item.id === facility.id)
-    const mismatch = facility && row && facility.latestInspectionId !== row.latestInspectionId
-    const key = `${facility?.id}:${facility?.latestInspectionId}`
-    if (mismatch && refreshedFor.current !== key) {
-      refreshedFor.current = key
-      browse.refresh()
-    }
-  }, [detail.detail, facilities])
+    if (listOutdated) browse.revalidate()
+  }, [listOutdated, detail.detail])
 
   useEffect(() => {
     if (selected) document.querySelector(`[data-result="${CSS.escape(selected)}"]`)?.scrollIntoView({ block: 'nearest' })
@@ -174,7 +175,7 @@ function Workspace() {
 
   function select(id: string) {
     if (nearby.locating) nearby.exit()
-    rememberOpener()
+    rememberOpener(id)
     workspace.openPlace(id)
     if (phone && snap === 'low') setSnap('mid')
   }
@@ -235,13 +236,14 @@ function Workspace() {
     else if (!nearby.origin) nearby.locate()
   }
 
-  useShortcut('escape', () => {
+  function dismissTop() {
     if (signIn.open) signIn.close()
     else if (panel && (top === 'tray' || !selected || document.activeElement?.closest('.tray-panel'))) {
       if (panel === 'compare') workspace.openPanel('saved')
       else closeTray()
     } else if (selected) workspace.closePlace()
-  }, { allowInInput: true, when: () => !helpOpen && !document.activeElement?.closest('[data-slot="dialog-content"], [role="listbox"], [role="alertdialog"], [aria-expanded="true"][role="combobox"]') })
+  }
+  useShortcut('escape', dismissTop, { allowInInput: true, when: () => !helpOpen && !document.activeElement?.closest('[data-slot="dialog-content"], [role="listbox"], [role="alertdialog"], [aria-expanded="true"][role="combobox"]') })
 
   const nearbyStatus = nearby.locating
     ? <p className="scope-note" role="status">Finding your location… <button type="button" className="link-button" onClick={nearby.exit}>Cancel</button></p>
@@ -252,12 +254,13 @@ function Workspace() {
         : null
 
   const mapNotices = <>
-    {browse.pointsError && <p role="alert">{browse.pointsError} <button type="button" className="link-button" onClick={browse.retryPoints}>Retry map data</button></p>}
+    {browse.pointsError && <p role="alert">{browse.pointsError} <button type="button" className="link-button" onClick={browse.revalidate}>Retry map data</button></p>}
+    {browse.pointsUpdating && <p role="status">Updating the map to match the list…</p>}
     {browse.snapshot?.stale && <p role="status">Showing an older map snapshot{browse.snapshot.generatedAt && ` from ${new Date(browse.snapshot.generatedAt).toLocaleString()}`} because the inspection source is unavailable.</p>}
     {nearby.locating && <p>Finding your location…</p>}
     {nearby.error && <p>{nearby.error}</p>}
   </>
-  const hasNotices = !!(browse.pointsError || browse.snapshot?.stale || nearby.locating || nearby.error)
+  const hasNotices = !!(browse.pointsError || browse.pointsUpdating || browse.snapshot?.stale || nearby.locating || nearby.error)
 
   return <AIUsageProvider userId={user?.collectionName === 'users' ? user.id : ''} onSignIn={signIn.show}>
     <nav className="skip-links" aria-label="Skip to">
@@ -276,20 +279,20 @@ function Workspace() {
         points={browse.points ?? []} selected={selectedPoint} hovered={hovered} origin={nearby.origin} fit={mapFit(filters, area, nearby.origin, browse)}
         bottomInset={phone ? Math.min(heights[snap], heights.mid) : 0} theme={theme} cancelKey={`${movement}`}
         onSelect={select} onHover={setHovered} onArea={onArea} onShowAll={leaveScope} />
-      <WorkspaceSheet phone={phone} top={top} snap={snap} heights={heights} onSnap={setSnap}>
-        <ResultsPanel browse={browse} scope={scope} filters={filters} facilities={facilities} selected={selected} hovered={hovered} saved={saved} comparison={comparison}
+      <WorkspaceSheet phone={phone} top={top} snap={snap} heights={heights} onSnap={setSnap} onEscape={dismissTop}>
+        <ResultsPanel browse={browse} outdated={listOutdated} scope={scope} filters={filters} facilities={facilities} selected={selected} hovered={hovered} saved={saved} comparison={comparison}
           nearbyStatus={nearbyStatus} offerCompare={workspace.compareChanged || !!selected && comparison.ids.includes(selected)} filtersOpen={filtersOpen}
           more={<MoreFilters filters={filters} permits={browse.latest?.facets.permits ?? []} radius={radius} nearby={!!nearby.origin}
             onApply={(next, miles) => { setRadius(miles); setFilters(next) }} onIntent={applyIntent}
             cancelKey={JSON.stringify([filters, selected, area, nearby.origin?.sequence])} />}
           onFiltersOpen={() => { setFiltersOpen(open => !open); if (snap === 'low') setSnap('mid') }}
           onChange={setFilters} onCounty={county => setFilters({ ...filters, county })} onQuery={search} onShowAll={showAll} onLeaveScope={leaveScope}
-          onSelect={select} onHover={setHovered} onCompare={() => { rememberOpener(); openCompare() }} />
+          onSelect={select} onHover={setHovered} onCompare={openCompare} />
         {selected && <aside className="detail-panel" aria-label="Place detail" key={selected}>
           <FacilityDetail id={selected} detail={detail.detail} error={detail.error} missing={detail.missing} reload={detail.reload}
             onClose={workspace.closePlace} user={user} onSignIn={signIn.show}
             mapped={browse.snapshot ? !!selectedPoint : undefined} coordinates={browse.snapshot ? selectedPoint?.coordinates ?? null : undefined}
-            origin={nearby.origin} retryMap={!browse.snapshot && browse.pointsError ? browse.retryPoints : null}
+            origin={nearby.origin} retryMap={!browse.snapshot && browse.pointsError ? browse.revalidate : null}
             saved={saved} comparison={comparison} onHelp={() => setHelpOpen(true)} />
         </aside>}
         {panel && <section className="tray-panel" id="tray" tabIndex={-1} data-panel={panel} aria-label={panel === 'compare' ? 'Comparison' : 'Saved places'}>
