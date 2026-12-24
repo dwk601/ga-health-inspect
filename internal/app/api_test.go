@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -669,7 +671,7 @@ INSERT INTO public.facilities(source_id,name,address,permit_type,last_inspection
 	cache := redis.NewClient(opts)
 	defer cache.Close()
 	// Force identical snapshots to expire and rebuild, waiting for each publication.
-	keys, err := cache.Keys(ctx, "gahi:"+os.Getenv("APP_ENV")+":*:points:meta").Result()
+	keys, err := cache.Keys(ctx, "gahi:"+os.Getenv("APP_ENV")+":*:snapshot:meta").Result()
 	if err != nil || len(keys) < 1 {
 		t.Fatalf("metadata discovery: %v %v", keys, err)
 	}
@@ -688,6 +690,16 @@ INSERT INTO public.facilities(source_id,name,address,permit_type,last_inspection
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A running process serves from memory; only a restarted one reads the cached snapshot.
+	restarted := func(use func(*httptest.Server)) {
+		t.Helper()
+		t.Run("restarted", func(t *testing.T) {
+			t.Setenv("DATABASE_URL", database)
+			t.Setenv("REDIS_URL", redisURL)
+			fresh, _ := startTestServer(t)
+			use(fresh)
+		})
+	}
 	for i := 0; i < 3; i++ {
 		b, err := cache.Get(ctx, metaKey).Bytes()
 		if err != nil {
@@ -702,22 +714,24 @@ INSERT INTO public.facilities(source_id,name,address,permit_type,last_inspection
 		if err := cache.Set(ctx, metaKey, b, time.Hour).Err(); err != nil {
 			t.Fatal(err)
 		}
-		code, _, _ = request(server, "/api/inspect/points", nil)
-		if code != 200 {
-			t.Fatalf("rebuild: %d", code)
-		}
-		deadline := time.Now().Add(2 * time.Second)
-		for {
-			b, _ = cache.Get(ctx, metaKey).Bytes()
-			_ = json.Unmarshal(b, &m)
-			if m["generatedAt"] != "2000-01-01T00:00:00.000000000Z" {
-				break
+		restarted(func(fresh *httptest.Server) {
+			code, h, _ := request(fresh, "/api/inspect/points", nil)
+			if code != 200 || h.Get("ETag") != updatedETag {
+				t.Fatalf("rebuild: %d %s", code, h.Get("ETag"))
 			}
-			if time.Now().After(deadline) {
-				t.Fatal("rebuild not published")
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				b, _ = cache.Get(ctx, metaKey).Bytes()
+				_ = json.Unmarshal(b, &m)
+				if m["generatedAt"] != "2000-01-01T00:00:00.000000000Z" {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("rebuild not published")
+				}
+				time.Sleep(10 * time.Millisecond)
 			}
-			time.Sleep(10 * time.Millisecond)
-		}
+		})
 	}
 	after, err := cache.Keys(ctx, "gahi:"+os.Getenv("APP_ENV")+":*").Result()
 	if err != nil || len(after) != len(before) {
@@ -731,13 +745,15 @@ INSERT INTO public.facilities(source_id,name,address,permit_type,last_inspection
 	if _, err = fillLock.Exec(ctx, `LOCK TABLE public.facilities IN ACCESS EXCLUSIVE MODE`); err != nil {
 		t.Fatal(err)
 	}
-	if err = cache.Do(ctx, "CLIENT", "PAUSE", "500", "ALL").Err(); err != nil {
-		t.Fatal(err)
-	}
-	code, h, fallbackBody := request(server, "/api/inspect/points", nil)
-	if code != 200 || h.Get("X-Inspection-Stale") != "true" || !bytes.Equal(fallbackBody, updated) {
-		t.Fatalf("fill failure fallback: %d %s", code, fallbackBody)
-	}
+	restarted(func(fresh *httptest.Server) {
+		if err := cache.Do(ctx, "CLIENT", "PAUSE", "500", "ALL").Err(); err != nil {
+			t.Fatal(err)
+		}
+		code, h, fallbackBody := request(fresh, "/api/inspect/points", nil)
+		if code != 200 || h.Get("X-Inspection-Stale") != "true" || !bytes.Equal(fallbackBody, updated) {
+			t.Fatalf("fill failure fallback: %d %s", code, fallbackBody)
+		}
+	})
 	if err = fillLock.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -784,6 +800,165 @@ INSERT INTO public.facilities(source_id,name,address,permit_type,last_inspection
 	if err := json.Unmarshal(detail, &live); code != 200 || err != nil || live.Community.RatingCount != 1 || live.Community.RatingAverage == nil || *live.Community.RatingAverage != 4 {
 		t.Fatalf("redis down detail: %d %s", code, detail)
 	}
+	t.Run("browse", func(t *testing.T) {
+		t.Setenv("APP_ENV", os.Getenv("APP_ENV")+"-browse")
+		t.Setenv("DATABASE_URL", database)
+		t.Setenv("REDIS_URL", redisURL)
+		server, _ := startTestServer(t)
+		exec := func(sql string) {
+			t.Helper()
+			if _, err := admin.Exec(ctx, sql); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Cleanup(func() {
+			exec(`DELETE FROM public.inspections WHERE facility_id LIKE '%browse-%';
+DELETE FROM public.gnr_inspections WHERE facility_id LIKE '%browse-%';
+DELETE FROM public.facilities WHERE source_id LIKE '%browse-%';
+DELETE FROM public.etl_runs WHERE finished IN ('2100-01-01', '2101-01-01')`)
+		})
+		// 105 identical grade A places plus one record per grade and score rule.
+		exec(`CREATE TEMPORARY TABLE browse_places (id text, permit text, age int, score numeric, grade text, location text);
+INSERT INTO browse_places SELECT 'browse-bulk-'||lpad(n::text,3,'0'), 'Food Service', 10, 90, 'A', '!3d33.749!4d-84.388' FROM generate_series(1,105) n;
+INSERT INTO browse_places VALUES
+('browse-b','Food Service',100,85,'b','!3d33.749!4d-84.388'),
+('browse-nograde','Food Service',10,70,NULL,'!3d33.749!4d-84.388'),
+('browse-zero','Food Service',10,0,NULL,'!3d32.08!4d-81.10'),
+('gnr:browse-pool','Seasonal Pool',10,0,NULL,'!3d33.749!4d-84.388'),
+('browse-unmapped','Food Service',10,75,'C',NULL),
+('browse-tie','Food Service',10,60,'C','!3d33.749!4d-84.388'),
+('browse-listing','Food Service',10,80,'A','!3d33.749!4d-84.388');
+INSERT INTO public.facilities(source_id,name,address,permit_type,last_inspection_date,last_inspection_score,raw,google_places)
+SELECT id, id, E'1 Test St\r\nBROWSEVILLE, GA 30000', permit, (now() AT TIME ZONE 'America/New_York')::date - CASE WHEN id='browse-listing' THEN 1 ELSE age END, score, '{}', 'https://maps.example/'||location FROM browse_places;
+INSERT INTO public.inspections(facility_id,source_id,report_template,inspection_date,score,raw,violations_hash,report_fields)
+SELECT id, 8, 'test', (now() AT TIME ZONE 'America/New_York')::date - age, score, '{}', 'x', jsonb_build_object('grade', grade) FROM browse_places WHERE id NOT LIKE 'gnr:%';
+INSERT INTO public.inspections(facility_id,source_id,report_template,inspection_date,score,raw,violations_hash,report_fields)
+VALUES ('browse-tie', 10, 'test', (now() AT TIME ZONE 'America/New_York')::date - 10, 99, '{}', 'x', '{"grade":"A"}');
+INSERT INTO public.gnr_inspections(source_id,facility_id,inspection_date,score,grade,raw)
+SELECT 'GNR-BROWSE-POOL', id, (now() AT TIME ZONE 'America/New_York')::date - age, score, grade, '{}' FROM browse_places WHERE id LIKE 'gnr:%';
+DROP TABLE browse_places;
+INSERT INTO public.etl_runs(started,finished,status,options,next_page) VALUES (now(), '2100-01-01', 'caught_up', '{}', 1)`)
+
+		type place struct {
+			ID     string   `json:"id"`
+			City   *string  `json:"city"`
+			County *string  `json:"county"`
+			Grade  *string  `json:"lastInspectionGrade"`
+			Score  *float64 `json:"lastInspectionScore"`
+			Status string   `json:"scoreStatus"`
+			Latest *string  `json:"latestInspectionId"`
+		}
+		type count struct {
+			Name  string `json:"name"`
+			Count int    `json:"count"`
+		}
+		type page struct {
+			Version    string  `json:"version"`
+			AsOf       string  `json:"asOf"`
+			Total      int     `json:"total"`
+			Mapped     int     `json:"mappedTotal"`
+			Unfiltered int     `json:"unfilteredTotal"`
+			Hidden     int     `json:"hiddenByFilters"`
+			NextOffset *int    `json:"nextOffset"`
+			Facilities []place `json:"facilities"`
+			Facets     struct {
+				Grades map[string]int `json:"grades"`
+			} `json:"facets"`
+			Suggestions struct {
+				Cities   []count `json:"cities"`
+				Counties []count `json:"counties"`
+				Places   []place `json:"places"`
+			} `json:"suggestions"`
+			MapMask []byte `json:"mapMask"`
+		}
+		var points struct {
+			Version string `json:"version"`
+			Points  []struct {
+				ID string `json:"id"`
+			} `json:"points"`
+		}
+		refresh := func() {
+			t.Helper()
+			code, _, body := request(server, "/api/inspect/points", nil)
+			if err := json.Unmarshal(body, &points); code != 200 || err != nil {
+				t.Fatalf("points: %d %s", code, body)
+			}
+		}
+		browse := func(payload string) (result page) {
+			t.Helper()
+			code, _, body := request(server, "/api/inspect/browse", map[string]string{"Content-Type": "application/json"}, payload)
+			if err := json.Unmarshal(body, &result); code != 200 || err != nil {
+				t.Fatalf("browse %s: %d %s", payload, code, body)
+			}
+			return result
+		}
+		refresh()
+		first := browse(`{"filters":{"q":"browseville","sort":"score-asc"},"limit":100}`)
+		grades := map[string]int{"A": 106, "B": 1, "C": 1, "U": 0}
+		if first.Total != 112 || first.Mapped != 111 || first.Unfiltered != 112 || first.Hidden != 0 || first.NextOffset == nil || *first.NextOffset != 100 || !maps.Equal(first.Facets.Grades, grades) {
+			t.Fatalf("totals: %+v", first)
+		}
+		if !slices.Equal(first.Suggestions.Cities, []count{{"Browseville", 112}}) || len(first.Suggestions.Places) != 4 {
+			t.Fatalf("suggestions: %+v", first.Suggestions)
+		}
+		second := browse(fmt.Sprintf(`{"filters":{"q":"browseville","sort":"score-asc"},"limit":100,"offset":100,"version":%q,"asOf":%q}`, first.Version, first.AsOf))
+		places := map[string]place{}
+		order := []string{}
+		for _, p := range append(first.Facilities, second.Facilities...) {
+			places[p.ID] = p
+			order = append(order, p.ID)
+		}
+		if len(places) != 112 || len(order) != 112 || second.NextOffset != nil || !slices.Equal(order[:4], []string{"browse-zero", "browse-nograde", "browse-unmapped", "browse-listing"}) || order[110] != "browse-tie" || order[111] != "gnr:browse-pool" {
+			t.Fatalf("score order and paging: %d %v", len(places), order)
+		}
+		for id, want := range map[string]struct {
+			grade, status, latest, county string
+		}{
+			"browse-b":        {"B", "scored", "8", "Fulton"},
+			"browse-nograde":  {"", "scored", "8", "Fulton"},
+			"browse-zero":     {"", "scored", "8", "Chatham"},
+			"gnr:browse-pool": {"", "not_scored", "GNR-BROWSE-POOL", "Fulton"},
+			"browse-unmapped": {"C", "scored", "8", ""},
+			"browse-tie":      {"A", "scored", "10", "Fulton"},
+			"browse-listing":  {"", "scored", "", "Fulton"},
+		} {
+			p := places[id]
+			value := func(s *string) string {
+				if s == nil {
+					return ""
+				}
+				return *s
+			}
+			if value(p.Grade) != want.grade || p.Status != want.status || value(p.Latest) != want.latest || value(p.County) != want.county || value(p.City) != "Browseville" {
+				t.Errorf("%s: grade=%q status=%q latest=%q county=%q city=%q", id, value(p.Grade), p.Status, value(p.Latest), value(p.County), value(p.City))
+			}
+		}
+		members := []string{}
+		for i, p := range points.Points {
+			if first.MapMask[i/8]&(1<<(i%8)) != 0 {
+				members = append(members, p.ID)
+			}
+		}
+		mapped := slices.DeleteFunc(slices.Sorted(maps.Keys(places)), func(id string) bool { return id == "browse-unmapped" })
+		if points.Version != first.Version || len(first.MapMask) != (len(points.Points)+7)/8 || !slices.Equal(members, mapped) {
+			t.Fatalf("map membership: %v", members)
+		}
+		filtered := browse(`{"filters":{"q":"browseville","grade":["B","C"],"since":30}}`)
+		if filtered.Total != 1 || filtered.Hidden != 111 || filtered.Facilities[0].ID != "browse-unmapped" || !maps.Equal(filtered.Facets.Grades, map[string]int{"A": 106, "B": 0, "C": 1, "U": 0}) {
+			t.Fatalf("grade and date filters: %+v", filtered)
+		}
+		county := browse(`{"filters":{"q":"chat","county":"Fulton"}}`)
+		if county.Total != 0 || !slices.Equal(county.Suggestions.Counties, []count{{"Chatham", 1}}) {
+			t.Fatalf("county suggestion: %+v", county.Suggestions)
+		}
+		exec(`UPDATE public.facilities SET name='renamed' WHERE source_id='browse-b';
+INSERT INTO public.etl_runs(started,finished,status,options,next_page) VALUES (now(), '2101-01-01', 'caught_up', '{}', 1)`)
+		refresh()
+		code, _, body := request(server, "/api/inspect/browse", map[string]string{"Content-Type": "application/json"}, fmt.Sprintf(`{"filters":{},"offset":40,"version":%q,"asOf":%q}`, first.Version, first.AsOf))
+		if code != 409 || !strings.Contains(string(body), "snapshot_changed") {
+			t.Fatalf("old page: %d %s", code, body)
+		}
+	})
 	for _, db := range []string{adminURL, adminURL + "&role=ga_inspect_reader"} {
 		super, _ := start(db, "")
 		code, _, _ = request(super, "/api/inspect/search", nil)
