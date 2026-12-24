@@ -1,73 +1,83 @@
-import { useEffect, useRef, useState } from 'react'
-import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@ui-sdk/react/collapsible'
-import { AIUsageControl, useAI } from './AIUsage'
-import { aiUserId } from './api'
-import type { SearchFilters, SearchIntent } from './types'
+import { Toggle, ToggleGroup } from '@ui-sdk/react/toggle'
+import { X } from 'lucide-react'
+import { FilterSelect } from './FilterSelect'
+import { GradeMark } from './GradeMark'
+import { GRADES, SINCE_OPTIONS } from './filterParams'
+import { placeTypeLabels } from './format'
+import type { BrowseFilters, BrowseResponse, Grade, PlaceType, SinceDays } from './types'
 
-function NaturalLanguageSearch({ onIntent, cancelKey }: { onIntent: (intent: SearchIntent) => void; cancelKey: string }) {
-  const ai = useAI()
-  const [text, setText] = useState('')
-  const [message, setMessage] = useState('')
-  const [busy, setBusy] = useState(false)
-  const controller = useRef<AbortController | null>(null)
-  const currentKey = useRef(cancelKey); currentKey.current = cancelKey
-  useEffect(() => { controller.current?.abort(); setBusy(false) }, [cancelKey])
-  useEffect(() => () => controller.current?.abort(), [])
-  function cancel() { controller.current?.abort(); setBusy(false) }
-  async function interpret() {
-    if (!ai.allowed) return
-    cancel()
-    const next = new AbortController(); controller.current = next
-    const key = currentKey.current
-    setBusy(true); setMessage('')
-    try {
-      const intent = await ai.request<SearchIntent>('search', { text }, next.signal)
-      if (next.signal.aborted || currentKey.current !== key || aiUserId() !== ai.userId) return
-      if (intent.clarification) setMessage(intent.clarification)
-      else { onIntent(intent); setMessage('Filters applied. Review and edit them below.') }
-    } catch (failure) { if (!next.signal.aborted && currentKey.current === key && aiUserId() === ai.userId) setMessage((failure as Error).message) }
-    finally { if (!next.signal.aborted) setBusy(false) }
-  }
+const ANY = 'any'
+const typeChoices = [{ value: ANY, label: 'Type' }, ...Object.entries(placeTypeLabels).map(([value, label]) => ({ value, label }))]
+const sinceChoices = [{ value: ANY, label: 'Date' }, ...Object.entries(SINCE_OPTIONS).map(([value, label]) => ({ value, label }))]
+
+type Change = (filters: BrowseFilters) => void
+
+export function DiscoveryFilters({ filters, facets, onChange, onCounty }: {
+  filters: BrowseFilters
+  facets: BrowseResponse['facets'] | undefined
+  onChange: Change
+  onCounty: (county: string | undefined) => void
+}) {
+  const counties = [...new Set([...(filters.county ? [filters.county] : []), ...(facets?.counties ?? [])])]
   return <>
-    <AIUsageControl />
-    {ai.userId && <form aria-label="Natural-language search" onSubmit={event => { event.preventDefault(); void interpret() }}>
-      <label htmlFor="ai-search">Describe your search</label>
-      <p id="ai-search-help" className="muted">AI processes this text with the configured provider. Do not include personal information. Use names, addresses, permit types or numeric score ranges. Nearby search asks for location separately; coordinates are not sent to AI.</p>
-      <textarea id="ai-search" name="text" required maxLength={1000} value={text} aria-describedby="ai-search-help" onChange={event => { cancel(); setText(event.target.value); setMessage('') }} placeholder="Restaurants on Peachtree with a score of at least 90" />
-      <div className="ai-actions"><button type="submit" disabled={busy || !ai.allowed}>{busy ? 'Reading search…' : 'Create filters with AI'}</button>{busy && <button type="button" onClick={cancel}>Cancel</button>}</div>
-    </form>}
-    <p role="status">{message}</p>
+    <ToggleGroup multiple className="grades" aria-label="Grade" value={filters.grade ?? []}
+      onValueChange={value => onChange({ ...filters, grade: GRADES.filter(grade => value.includes(grade)) })}>
+      {GRADES.map((grade: Grade) => {
+        const count = facets?.grades[grade]
+        return <Toggle key={grade} value={grade} aria-label={count === undefined ? `Grade ${grade}` : `Grade ${grade}, ${count} ${count === 1 ? 'place' : 'places'}`}>
+          <GradeMark grade={grade} size={24} decorative />
+          <span>{count?.toLocaleString() ?? '–'}</span>
+        </Toggle>
+      })}
+    </ToggleGroup>
+    <FilterSelect marked label="County" className="county-select" value={filters.county ?? ANY}
+      choices={[{ value: ANY, label: 'County' }, ...counties.map(county => ({ value: county, label: county }))]}
+      onChange={value => onCounty(value === ANY ? undefined : value)} />
+    <FilterSelect marked label="Type of place" value={filters.type ?? ANY} choices={typeChoices}
+      onChange={value => onChange({ ...filters, type: value === ANY ? undefined : value as PlaceType })} />
+    <FilterSelect marked label="Last inspected" value={filters.since ? String(filters.since) : ANY} choices={sinceChoices}
+      onChange={value => onChange({ ...filters, since: value === ANY ? undefined : Number(value) as SinceDays })} />
   </>
 }
 
-export function DiscoveryFilters({ filters, onFilters, onIntent, nearby, cancelKey }: {
-  filters: SearchFilters; onFilters: (filters: SearchFilters) => void; onIntent: (intent: SearchIntent) => void; nearby: boolean; cancelKey: string
-}) {
-  const ai = useAI()
-  const [draft, setDraft] = useState(filters)
-  const [cancelVersion, setCancelVersion] = useState(0)
-  useEffect(() => { setDraft(filters) }, [filters])
-  function cancel() { setCancelVersion(version => version + 1) }
-  function change(field: keyof SearchFilters, value: string) { cancel(); setDraft({ ...draft, [field]: value }) }
-  const active = [filters.name && `Name: ${filters.name}`, filters.address && `Address: ${filters.address}`, filters.minScore && `Score ≥ ${filters.minScore}`, filters.maxScore && `Score ≤ ${filters.maxScore}`, nearby && `Within ${filters.radius || 25} miles`].filter(Boolean)
-  function clear() { cancel(); onFilters({ name: '', address: '', minScore: '', maxScore: '', radius: '25' }) }
-  return <>
-    {active.length > 0 && <div className="active-filters"><ul role="list" aria-label="Active extra filters">{active.map(label => <li key={String(label)}>{label}</li>)}</ul><button type="button" onClick={clear}>Clear extra filters</button></div>}
-    <Collapsible className="discovery-filters">
-    <CollapsibleTrigger>More filters & AI search</CollapsibleTrigger>
-    <CollapsiblePanel keepMounted>
-    <NaturalLanguageSearch key={ai.userId} onIntent={onIntent} cancelKey={JSON.stringify([cancelKey, cancelVersion])} />
-    <form aria-label="Manual search filters" onSubmit={event => { event.preventDefault(); cancel(); onFilters(draft) }}>
-      <label htmlFor="filter-name">Name contains</label><input id="filter-name" name="name" maxLength={200} value={draft.name} onChange={event => change('name', event.target.value)} />
-      <label htmlFor="filter-address">Address contains</label><input id="filter-address" name="address" maxLength={200} value={draft.address} onChange={event => change('address', event.target.value)} />
-      <div className="score-filters">
-        <div><label htmlFor="min-score">Minimum score</label><input id="min-score" name="minScore" type="number" step="any" min={-10000} max={10000} value={draft.minScore} onChange={event => change('minScore', event.target.value)} /></div>
-        <div><label htmlFor="max-score">Maximum score</label><input id="max-score" name="maxScore" type="number" step="any" min={draft.minScore || -10000} max={10000} value={draft.maxScore} onChange={event => change('maxScore', event.target.value)} /></div>
-      </div>
-      {nearby && <><label htmlFor="near-radius">Nearby radius (miles)</label><input id="near-radius" name="radius" type="number" min={1} max={100} step="any" required value={draft.radius} onChange={event => change('radius', event.target.value)} /></>}
-      <p className="muted">Scores are source values, not visitor ratings. Different permit types may use different scales.</p>
-      <div className="ai-actions"><button type="submit">Apply filters</button><button type="button" onClick={clear}>Clear extra filters</button></div>
-    </form>
-    </CollapsiblePanel>
-  </Collapsible></>
+type Chip = { key: string; label: string; without: BrowseFilters }
+
+export function filterChips(filters: BrowseFilters): Chip[] {
+  const chips: Chip[] = (filters.grade ?? []).map(grade => ({
+    key: `grade-${grade}`, label: `Grade ${grade}`, without: { ...filters, grade: filters.grade?.filter(item => item !== grade) },
+  }))
+  const add = (key: keyof BrowseFilters, label: string) => chips.push({ key, label, without: { ...filters, [key]: undefined } })
+  if (filters.city) add('city', filters.city)
+  if (filters.county) add('county', `${filters.county} County`)
+  if (filters.type) add('type', placeTypeLabels[filters.type])
+  if (filters.since) add('since', `Past ${SINCE_OPTIONS[filters.since]}`)
+  if (filters.name) add('name', `Name: ${filters.name}`)
+  if (filters.address) add('address', `Address: ${filters.address}`)
+  if (filters.permit) add('permit', `Permit: ${filters.permit}`)
+  if (filters.minScore != null) add('minScore', `Score ≥ ${filters.minScore}`)
+  if (filters.maxScore != null) add('maxScore', `Score ≤ ${filters.maxScore}`)
+  return chips
+}
+
+/** Keeps the typed search and the sort, and drops every other filter. */
+export function withoutFilters({ q, sort }: BrowseFilters): BrowseFilters {
+  return { q, sort }
+}
+
+export function ActiveFilters({ filters, onChange }: { filters: BrowseFilters; onChange: Change }) {
+  const chips = filterChips(filters)
+  if (!chips.length) return null
+  // The removed chip takes focus with it, so hand it to the next control.
+  const remove = (next: BrowseFilters) => {
+    onChange(next)
+    requestAnimationFrame(() => {
+      if (document.activeElement === document.body) document.querySelector<HTMLElement>('.active-filters button, #search')?.focus()
+    })
+  }
+  return <div className="active-filters" role="group" aria-label="Active filters">
+    {chips.map(chip => <button key={chip.key} type="button" aria-label={`Remove filter ${chip.label}`} onClick={() => remove(chip.without)}>
+      {chip.label}<X size={14} aria-hidden />
+    </button>)}
+    <button type="button" className="link-button reset" onClick={() => remove(withoutFilters(filters))}>Reset</button>
+  </div>
 }

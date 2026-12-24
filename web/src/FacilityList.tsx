@@ -1,32 +1,68 @@
-import { useLayoutEffect, useRef } from 'react'
-import { ChevronRight } from 'lucide-react'
-import { formatDate } from './format'
-import { facilityTitle, facilityLabel, officialName } from './facilityName'
-import type { Facility, ComparisonSelection } from './types'
+import type { KeyboardEvent } from 'react'
+import { Bookmark, Columns2 } from 'lucide-react'
+import { GradeMark } from './GradeMark'
+import { COMPARE_LIMIT, type SavedStore } from './useSaved'
+import { facilityLabel, facilityTitle, officialName } from './facilityName'
+import { describeGrade, describeScore, formatDate, formatDistance, formatScore, placeTypeLabels } from './format'
+import type { ComparisonSelection, Summary } from './types'
 
-export function FacilityList({ facilities, restoreId, onRestored, onSelect, distances, comparison }: { comparison: ComparisonSelection; facilities: Facility[]; restoreId: string | null; onRestored: () => void; onSelect: (id: string) => void; distances?: Map<string, number> }) {
-  const restoreRow = useRef<HTMLButtonElement>(null)
-  useLayoutEffect(() => {
-    if (restoreId) {
-      (restoreRow.current ?? document.querySelector<HTMLInputElement>('#search'))?.focus()
-      onRestored()
-    }
-  }, [restoreId, onRestored])
+function moveBetweenRows(event: KeyboardEvent<HTMLUListElement>) {
+  if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+  const rows = [...event.currentTarget.querySelectorAll<HTMLElement>('.row-open')]
+  const current = (event.target as HTMLElement).closest('.row')?.querySelector<HTMLElement>('.row-open')
+  if (!current) return
+  event.preventDefault()
+  rows[rows.indexOf(current) + (event.key === 'ArrowDown' ? 1 : -1)]?.focus()
+}
 
-  if (!facilities.length) return <p className="empty">No facilities match. Try a shorter name, a street or city, or all permit types.</p>
-  return <ul className="facility-list">{facilities.map(f => {
-    const inspected = formatDate(f.lastInspectionDate)
-    const distance = distances?.get(f.id)
-    return <li key={f.id} className="facility-list-entry"><button ref={f.id === restoreId ? restoreRow : undefined} className="facility-row" onClick={() => onSelect(f.id)}>
-      <span className="facility-main">
-        <strong>{facilityTitle(f)}</strong>
-        {officialName(f) && <small>Listed as {officialName(f)}</small>}
-        {distance !== undefined && <small className="distance">{distance < 0.1 ? '<0.1' : distance.toFixed(1)} mi away</small>}
-        <small>{[f.permitType, f.address || 'Address unavailable'].filter(Boolean).join(' · ')}</small>
-        <small>{inspected ? `Inspected ${inspected}` : 'No inspection date'}</small>
+function Row({ facility, selected, hovered, saved, comparison, onSelect, onHover }: {
+  facility: Summary
+  selected: boolean
+  hovered: boolean
+  saved: SavedStore
+  comparison: ComparisonSelection
+  onSelect: (id: string) => void
+  onHover: (id: string | null) => void
+}) {
+  const { id } = facility
+  const isSaved = !!saved.get(id)
+  const compared = comparison.ids.includes(id)
+  const kind = facility.type ? placeTypeLabels[facility.type] : facility.permitType
+  const inspected = formatDate(facility.lastInspectionDate)
+  const official = officialName(facility)
+  return <li className="row" data-current={selected || undefined} data-hovered={hovered || undefined}
+    onPointerEnter={event => { if (event.pointerType !== 'touch') onHover(id) }} onPointerLeave={() => onHover(null)}
+    onFocus={() => onHover(id)} onBlur={() => onHover(null)}>
+    <button type="button" className="row-open" data-result={id} aria-current={selected || undefined} onClick={() => onSelect(id)}>
+      <GradeMark grade={facility.lastInspectionGrade} status={facility.scoreStatus} decorative />
+      <span className="row-text">
+        <span className="row-name">{facilityTitle(facility)}</span>
+        <span className="sr-only">, {describeGrade(facility.lastInspectionGrade)}, {describeScore(facility.lastInspectionScore, facility.scoreStatus)}</span>
+        {official && <small>Listed as {official}</small>}
+        <small>{[facility.city, kind].filter(Boolean).join(' · ') || facility.address || 'Address unavailable'}</small>
+        <small>{facility.distanceMiles !== undefined && `${formatDistance(facility.distanceMiles)} away · `}{inspected ? `Inspected ${inspected}` : 'No inspection date'}</small>
       </span>
-      <span className="score"><small>Inspection score</small><strong>{f.lastInspectionScore ?? <><span aria-hidden>—</span><span className="sr-only">unavailable</span></>}</strong></span>
-      <ChevronRight className="row-chevron" size={18} aria-hidden />
-    </button><label className="compare-choice"><input type="checkbox" checked={comparison.ids.includes(f.id)} disabled={comparison.ids.length >= 3 && !comparison.ids.includes(f.id)} onChange={() => comparison.toggle(f.id)} /><span>Compare<span className="sr-only"> {facilityLabel(f)}</span></span></label></li>
-  })}</ul>
+      <span className="row-score" data-status={facility.scoreStatus} aria-hidden>{formatScore(facility.lastInspectionScore, facility.scoreStatus)}</span>
+    </button>
+    <span className="row-actions">
+      <button type="button" className="icon-action" aria-pressed={isSaved} aria-label={`Save ${facilityTitle(facility)}`} title={isSaved ? 'Remove from saved' : 'Save'}
+        onClick={() => isSaved ? saved.remove(id) : saved.save(id)}><Bookmark size={18} fill={isSaved ? 'currentColor' : 'none'} aria-hidden /></button>
+      <button type="button" className="icon-action" aria-pressed={compared} aria-label={`Compare ${facilityLabel(facility)}`} title="Compare"
+        disabled={!compared && comparison.ids.length >= COMPARE_LIMIT} onClick={() => comparison.toggle(id)}><Columns2 size={18} aria-hidden /></button>
+    </span>
+  </li>
+}
+
+export function FacilityList({ facilities, selected, hovered, ...actions }: {
+  facilities: Summary[]
+  selected: string | null
+  hovered: string | null
+  saved: SavedStore
+  comparison: ComparisonSelection
+  onSelect: (id: string) => void
+  onHover: (id: string | null) => void
+}) {
+  return <ul className="facility-list" onKeyDown={moveBetweenRows}>
+    {facilities.map(facility => <Row key={facility.id} facility={facility} selected={facility.id === selected} hovered={facility.id === hovered} {...actions} />)}
+  </ul>
 }

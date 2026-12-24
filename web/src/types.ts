@@ -103,7 +103,6 @@ export type PointSnapshot = {
 }
 export type Snapshot = PointSnapshot & { generatedAt: string | null; stale: boolean }
 
-export type SearchFilters = { name: string; address: string; minScore: string; maxScore: string; radius: string }
 export type SearchIntent = { name: string; address: string; permit: string; minScore: number | null; maxScore: number | null; sort: '' | 'score-asc' | 'score-desc'; nearby: boolean; radius: number; clarification: string }
 export type MapArea = { bounds: [Coordinates, Coordinates]; center: Coordinates }
 export type Violation = { sourceKey: string; codeTitle: string | null; regulation: string | null; points: number | null; corrected: boolean | null; repeat: boolean | null; notes: string | null }

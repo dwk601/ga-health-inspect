@@ -1,5 +1,5 @@
 import PocketBase, { BaseAuthStore, ClientResponseError } from 'pocketbase'
-import type { AIUsage, BrowseRequest, BrowseResponse, Detail, Facility, PointSnapshot, Snapshot, SearchFilters } from './types'
+import type { AIUsage, BrowseRequest, BrowseResponse, Detail, Facility, PointSnapshot, Snapshot } from './types'
 
 export const pb = new PocketBase('/')
 
@@ -55,26 +55,8 @@ export async function getPoints(signal?: AbortSignal): Promise<Snapshot> {
     stale: response.headers.get('X-Inspection-Stale') === 'true',
   }
 }
-const searchCache = new Map<string, { expires: number; data: { facilities: Facility[] } }>()
 const facilityCache = new Map<string, { expires: number; facility: Facility | null }>()
 
-export async function search(q: string, permit: string, sort: string, signal: AbortSignal, filters?: SearchFilters, origin?: [number, number]) {
-  const params = new URLSearchParams({ q, permit, sort, name: filters?.name ?? '', address: filters?.address ?? '', minScore: filters?.minScore ?? '', maxScore: filters?.maxScore ?? '' })
-  const key = JSON.stringify([params.toString(), origin ?? null, origin ? filters?.radius || '25' : null])
-  const cached = searchCache.get(key)
-  if (cached && cached.expires > Date.now()) return cached.data
-  let data: { facilities: Facility[] }
-  if (origin) {
-    const response = await fetch('/api/inspect/search/nearby', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal, body: JSON.stringify({ coordinates: origin, filters: { q, permit, sort, name: filters?.name ?? '', address: filters?.address ?? '', minScore: filters?.minScore ? Number(filters.minScore) : null, maxScore: filters?.maxScore ? Number(filters.maxScore) : null, radius: Number(filters?.radius || 25) } }) })
-    if (!response.ok) throw new Error('Nearby search is unavailable. Check your filters or try again.')
-    data = await response.json() as { facilities: Facility[] }
-  } else data = await get<{ facilities: Facility[] }>(`/api/inspect/search?${params}`, signal)
-  if (!signal.aborted) {
-    searchCache.delete(key); searchCache.set(key, { expires: Date.now() + 300000, data })
-    if (searchCache.size > 20) searchCache.delete(searchCache.keys().next().value!)
-  }
-  return data
-}
 const LOOKUP_BATCH = 20
 async function lookupBatch(ids: string[], signal: AbortSignal) {
   const response = await fetch('/api/inspect/facilities/lookup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }), signal })
