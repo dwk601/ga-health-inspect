@@ -105,6 +105,7 @@
   .compare-table tr:has(> :nth-child(4)) .compare-result { gap: 6px; }
   .compare-table tr:has(> :nth-child(4)) .grade-mark { width: 32px; height: 32px; }
   .compare-table tr:has(> :nth-child(4)) .compare-score { font-size: 24px; }
+  .compare-table tr:has(> :nth-child(4)) .compare-unscored { font-size: 13px; }
 }
 
 @media (max-width: 760px) {
@@ -116,6 +117,7 @@
 
   .compare .compare-name, .compare .compare-remove { min-height: 44px; }
   .saved-open { min-height: 48px; }
+  .compare-table td a { display: inline-flex; align-items: center; min-height: 44px; }
   .compare-check { width: 44px; height: 44px; margin: 0; }
   .saved .select-wrap select, .saved-table input[type="text"] { height: 44px; font-size: 16px; }
 }
