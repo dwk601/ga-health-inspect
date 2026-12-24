@@ -23,21 +23,20 @@ import (
 )
 
 type service struct {
-	store *store
-	cache *pointsCache
-	ai    *aiService
+	store     *store
+	snapshots *snapshots
+	ai        *aiService
 }
 
 // Register adds read-only inspection routes without requiring either external service at startup.
 func Register(e *core.ServeEvent) {
-	s := &service{store: newStore(e.App.Logger()), cache: newCache(e.App.Logger()), ai: newAI()}
+	source := newStore(e.App.Logger())
+	s := &service{store: source, snapshots: newSnapshots(source, e.App.Logger()), ai: newAI()}
 	community.RegisterFacilityValidation(e.App, s.store.location)
 	e.App.OnTerminate().BindFunc(func(event *core.TerminateEvent) error {
+		s.snapshots.close()
 		if s.store.pool != nil {
 			s.store.pool.Close()
-		}
-		if s.cache.client != nil {
-			_ = s.cache.client.Close()
 		}
 		return event.Next()
 	})
@@ -45,6 +44,7 @@ func Register(e *core.ServeEvent) {
 	e.Router.POST("/api/inspect/ai/search", s.aiSearch).Bind(apis.RequireAuth("users"), apis.SkipSuccessActivityLog())
 	e.Router.GET("/api/inspect/ai/usage", s.aiUsage).Bind(apis.RequireAuth("users"), apis.SkipSuccessActivityLog())
 	e.Router.GET("/api/inspect/points", s.points)
+	e.Router.POST("/api/inspect/browse", s.browse).Bind(apis.SkipSuccessActivityLog())
 	e.Router.GET("/api/inspect/search", s.search).Bind(apis.SkipSuccessActivityLog(), &hook.Handler[*core.RequestEvent]{
 		Priority: apis.DefaultActivityLoggerMiddlewarePriority - 1,
 		Func: func(e *core.RequestEvent) error {
@@ -62,7 +62,12 @@ func Register(e *core.ServeEvent) {
 	e.Router.POST("/api/inspect/facilities/lookup", s.lookup).Bind(apis.SkipSuccessActivityLog())
 }
 func requestContext(e *core.RequestEvent) (context.Context, context.CancelFunc) {
-	return context.WithTimeout(e.Request.Context(), 3*time.Second)
+	return context.WithTimeout(e.Request.Context(), queryTimeout)
+}
+
+// snapshotContext allows for waiting out a cold snapshot build.
+func snapshotContext(e *core.RequestEvent) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(e.Request.Context(), 7*time.Second)
 }
 func (s *service) search(e *core.RequestEvent) error {
 	e.Response.Header().Set("Cache-Control", "no-store")
@@ -187,21 +192,22 @@ func matches(header, tag string) bool {
 	}
 	return false
 }
-func servePoints(e *core.RequestEvent, m metadata, blob []byte, stale bool) error {
+func servePoints(e *core.RequestEvent, snap *snapshot, stale bool) error {
 	h := e.Response.Header()
 	h.Set("Vary", "Accept-Encoding")
-	h.Set("X-Inspection-Generated-At", m.GeneratedAt)
+	h.Set("X-Inspection-Generated-At", snap.generatedAt.Format(timestampLayout))
 	if stale {
 		h.Set("Cache-Control", "no-store")
 		h.Set("Warning", `110 - "Response is stale"`)
 		h.Set("X-Inspection-Stale", "true")
 	} else {
 		h.Set("Cache-Control", "public, max-age=0, must-revalidate")
-		h.Set("ETag", m.ETag)
-		if matches(e.Request.Header.Get("If-None-Match"), m.ETag) {
+		h.Set("ETag", snap.etag)
+		if matches(e.Request.Header.Get("If-None-Match"), snap.etag) {
 			return e.NoContent(http.StatusNotModified)
 		}
 	}
+	blob := snap.pointsGzip
 	if httpencoding.AcceptsGzip(e.Request.Header.Get("Accept-Encoding")) {
 		h.Set("Content-Encoding", "gzip")
 	} else {
@@ -214,83 +220,23 @@ func servePoints(e *core.RequestEvent, m metadata, blob []byte, stale bool) erro
 	h.Set("Content-Type", "application/json")
 	e.Response.WriteHeader(http.StatusOK)
 	_, err := e.Response.Write(blob)
+	return clientGone(e, err)
+}
+
+// clientGone drops write errors caused by the client disconnecting.
+func clientGone(e *core.RequestEvent, err error) error {
 	if e.Request.Context().Err() != nil || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
 		return nil
 	}
 	return err
 }
-func (s *service) cached(e *core.RequestEvent, ctx context.Context, r *cacheRequest, key string, stale bool) (bool, error) {
-	m, err := r.meta(ctx, key)
-	if err != nil {
-		return false, nil
-	}
-	if !stale {
-		t, err := time.Parse(time.RFC3339Nano, m.GeneratedAt)
-		if err != nil || time.Since(t) >= time.Hour {
-			return false, nil
-		}
-	}
-	if !stale && matches(e.Request.Header.Get("If-None-Match"), m.ETag) {
-		return true, servePoints(e, m, nil, stale)
-	}
-	s.cache.mu.Lock()
-	var blob []byte
-	if s.cache.blobKey == m.Blob {
-		blob = s.cache.blob
-	}
-	s.cache.mu.Unlock()
-	if blob == nil {
-		blob, err = r.get(ctx, m.Blob, time.Second)
-		if err != nil {
-			return false, nil
-		}
-		s.cache.mu.Lock()
-		s.cache.blobKey, s.cache.blob = m.Blob, blob
-		s.cache.mu.Unlock()
-	}
-	return true, servePoints(e, m, blob, stale)
-}
+
 func (s *service) points(e *core.RequestEvent) error {
-	ctx, cancel := context.WithTimeout(e.Request.Context(), 7*time.Second)
+	ctx, cancel := snapshotContext(e)
 	defer cancel()
-	r := &cacheRequest{cache: s.cache}
-	var gen string
-	var err error
-	if s.store.pool == nil {
-		err = errors.New("source unavailable")
-	} else {
-		queryCtx, queryCancel := context.WithTimeout(ctx, 3*time.Second)
-		gen, err = generation(queryCtx, s.store.pool)
-		queryCancel()
-	}
+	snap, stale, err := s.snapshots.get(ctx, true)
 	if err != nil {
-		if e.Request.Context().Err() != nil {
-			return nil
-		}
-		e.App.Logger().Warn("Inspection source failed", "error", err)
-		if ok, err := s.cached(e, ctx, r, s.cache.prefix+"points:last-good", true); ok {
-			return err
-		}
 		return unavailable(e, err)
 	}
-	if ok, err := s.cached(e, ctx, r, s.cache.metaKey(gen), false); ok {
-		return err
-	}
-	if e.Request.Context().Err() != nil {
-		return nil
-	}
-	m, blob, err := s.cache.fill(ctx, s.store, gen, r.failed)
-	if err != nil {
-		if e.Request.Context().Err() != nil {
-			return nil
-		}
-		e.App.Logger().Warn("Inspection fill failed", "error", err)
-		// Retry the last-good cache after a failed fill, even if the initial read timed out.
-		retry := &cacheRequest{cache: s.cache}
-		if ok, err := s.cached(e, ctx, retry, s.cache.prefix+"points:last-good", true); ok {
-			return err
-		}
-		return unavailable(e, err)
-	}
-	return servePoints(e, m, blob, false)
+	return servePoints(e, snap, stale)
 }

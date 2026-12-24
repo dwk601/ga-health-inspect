@@ -68,31 +68,6 @@ func generation(ctx context.Context, q interface {
 	return t.UTC().Format("2006-01-02T15:04:05.000000Z"), nil
 }
 
-const facilityFields = `source_id, name, address, phone, permit_type, permit_number, to_char(last_inspection_date, 'YYYY-MM-DD'), last_inspection_score, google_places`
-
-type facility struct {
-	ID                  string    `json:"id"`
-	Name                *string   `json:"name"`
-	Address             *string   `json:"address"`
-	Phone               *string   `json:"phone"`
-	PermitType          *string   `json:"permitType"`
-	PermitNumber        *string   `json:"permitNumber"`
-	LastInspectionDate  *string   `json:"lastInspectionDate"`
-	LastInspectionScore *float64  `json:"lastInspectionScore"`
-	GooglePlaces        *string   `json:"googlePlaces"`
-	PlaceName           *string   `json:"placeName"`
-	Coordinates         []float64 `json:"coordinates,omitempty"`
-	DistanceMiles       *float64  `json:"distanceMiles,omitempty"`
-}
-
-func scanFacility(row interface{ Scan(...any) error }) (facility, error) {
-	var f facility
-	err := row.Scan(&f.ID, &f.Name, &f.Address, &f.Phone, &f.PermitType, &f.PermitNumber, &f.LastInspectionDate, &f.LastInspectionScore, &f.GooglePlaces)
-	f.PlaceName = placeName(f.GooglePlaces)
-	f.Coordinates = coordinates(f.GooglePlaces)
-	return f, err
-}
-
 var coordinateName = regexp.MustCompile(`(?i)^[\d\s.,°'′"″+\-NSEW]*\d[\d\s.,°'′"″+\-NSEW]*$`)
 
 // The place segment is the first path segment after /maps/place/, matching the SQL split_part convention below.
@@ -150,12 +125,7 @@ func (s *store) search(ctx context.Context, filters searchFilters) ([]facility, 
 	if s.pool == nil {
 		return nil, errors.New("source unavailable")
 	}
-	normalized := strings.Map(func(r rune) rune {
-		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' {
-			return r
-		}
-		return -1
-	}, strings.ToLower(query))
+	normalized := normalizedName(query)
 	query = literalQuery(query)
 	order := ""
 	if sorting == "score-asc" {
@@ -171,39 +141,42 @@ func (s *store) search(ctx context.Context, filters searchFilters) ([]facility, 
 	if len(filters.Origin) == 2 {
 		limit = ""
 	} // Filter spatial candidates before taking the nearest places.
-	rows, err := s.pool.Query(ctx, `SELECT `+facilityFields+` FROM public.facilities WHERE ($1 = '' OR name ILIKE '%' || $1 || '%' ESCAPE E'\\' OR address ILIKE '%' || $1 || '%' ESCAPE E'\\' OR source_id ILIKE '%' || $1 || '%' ESCAPE E'\\' OR ($3 <> '' AND (strpos(`+nameNorm+`, $3) > 0 OR strpos(`+searchPlace+`, $3) > 0))) AND ($2 = '' OR permit_type = $2) AND ($4='' OR name ILIKE '%' || $4 || '%' ESCAPE E'\\' OR ($8<>'' AND strpos(`+searchPlace+`,$8)>0)) AND ($5='' OR address ILIKE '%' || $5 || '%' ESCAPE E'\\') AND ($6::numeric IS NULL OR last_inspection_score >= $6) AND ($7::numeric IS NULL OR last_inspection_score <= $7) ORDER BY `+order+`CASE WHEN $3 = '' THEN 2 WHEN strpos(`+nameNorm+`, $3) = 1 OR strpos(`+searchPlace+`, $3) = 1 THEN 0 WHEN strpos(`+nameNorm+`, $3) > 0 OR strpos(`+searchPlace+`, $3) > 0 THEN 1 ELSE 2 END, name NULLS LAST, source_id`+limit, query, permit, normalized, literalQuery(filters.Name), literalQuery(filters.Address), filters.MinScore, filters.MaxScore, normalizedName(filters.Name))
+	rows, err := s.pool.Query(ctx, `SELECT source_id, google_places, last_inspection_score FROM public.facilities WHERE ($1 = '' OR name ILIKE '%' || $1 || '%' ESCAPE E'\\' OR address ILIKE '%' || $1 || '%' ESCAPE E'\\' OR source_id ILIKE '%' || $1 || '%' ESCAPE E'\\' OR ($3 <> '' AND (strpos(`+nameNorm+`, $3) > 0 OR strpos(`+searchPlace+`, $3) > 0))) AND ($2 = '' OR permit_type = $2) AND ($4='' OR name ILIKE '%' || $4 || '%' ESCAPE E'\\' OR ($8<>'' AND strpos(`+searchPlace+`,$8)>0)) AND ($5='' OR address ILIKE '%' || $5 || '%' ESCAPE E'\\') AND ($6::numeric IS NULL OR last_inspection_score >= $6) AND ($7::numeric IS NULL OR last_inspection_score <= $7) ORDER BY `+order+`CASE WHEN $3 = '' THEN 2 WHEN strpos(`+nameNorm+`, $3) = 1 OR strpos(`+searchPlace+`, $3) = 1 THEN 0 WHEN strpos(`+nameNorm+`, $3) > 0 OR strpos(`+searchPlace+`, $3) > 0 THEN 1 ELSE 2 END, name NULLS LAST, source_id`+limit, query, permit, normalized, literalQuery(filters.Name), literalQuery(filters.Address), filters.MinScore, filters.MaxScore, normalizedName(filters.Name))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	result := []facility{}
+	type match struct {
+		id       string
+		score    *float64
+		distance float64
+	}
+	matches := []match{}
 	for rows.Next() {
-		f, err := scanFacility(rows)
-		if err != nil {
+		var m match
+		var placeURL *string
+		if err := rows.Scan(&m.id, &placeURL, &m.score); err != nil {
 			return nil, err
 		}
-		result = append(result, f)
+		if len(filters.Origin) == 2 {
+			location := coordinates(placeURL)
+			if location == nil {
+				continue
+			}
+			if m.distance = miles(filters.Origin, location); m.distance > filters.Radius {
+				continue
+			}
+		}
+		matches = append(matches, m)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	if len(filters.Origin) == 2 {
-		nearby := make([]facility, 0, len(result))
-		for _, f := range result {
-			if len(f.Coordinates) != 2 {
-				continue
-			}
-			distance := miles(filters.Origin, f.Coordinates)
-			if distance > filters.Radius {
-				continue
-			}
-			f.DistanceMiles = &distance
-			nearby = append(nearby, f)
-		}
-		sort.SliceStable(nearby, func(i, j int) bool {
-			a, b := nearby[i], nearby[j]
+		sort.SliceStable(matches, func(i, j int) bool {
+			a, b := matches[i], matches[j]
 			if sorting != "" {
-				x, y := a.LastInspectionScore, b.LastInspectionScore
+				x, y := a.score, b.score
 				if x == nil && y != nil {
 					return false
 				}
@@ -217,34 +190,56 @@ func (s *store) search(ctx context.Context, filters searchFilters) ([]facility, 
 					return *x > *y
 				}
 			}
-			if *a.DistanceMiles != *b.DistanceMiles {
-				return *a.DistanceMiles < *b.DistanceMiles
+			if a.distance != b.distance {
+				return a.distance < b.distance
 			}
-			return a.ID < b.ID
+			return a.id < b.id
 		})
-		if len(nearby) > 20 {
-			nearby = nearby[:20]
+		if len(matches) > 20 {
+			matches = matches[:20]
 		}
-		return nearby, nil
+	}
+	ids := make([]string, len(matches))
+	for i, m := range matches {
+		ids[i] = m.id
+	}
+	result, err := s.lookup(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	if len(filters.Origin) == 2 {
+		for i := range result {
+			if result[i].Coordinates != nil {
+				distance := miles(filters.Origin, result[i].Coordinates)
+				result[i].DistanceMiles = &distance
+			}
+		}
 	}
 	return result, nil
 }
 
+var lookupSQL = latestSQL(`, f.phone, f.permit_number`, ` AND facility_id = ANY($1)`, `
+WHERE f.source_id = ANY($1)`)
+
+// lookup returns the known facilities in the order of ids.
 func (s *store) lookup(ctx context.Context, ids []string) ([]facility, error) {
 	if s.pool == nil {
 		return nil, errors.New("source unavailable")
 	}
-	rows, err := s.pool.Query(ctx, `SELECT `+facilityFields+` FROM public.facilities WHERE source_id = ANY($1)`, ids)
+	rows, err := s.pool.Query(ctx, lookupSQL, ids)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	found := make(map[string]facility, len(ids))
 	for rows.Next() {
-		f, err := scanFacility(rows)
-		if err != nil {
+		var row sourceRow
+		var f facility
+		if err := rows.Scan(row.targets(&f.Phone, &f.PermitNumber)...); err != nil {
 			return nil, err
 		}
+		f.summary, f.GooglePlaces = row.summarize(), row.placeURL
+		f.County = countyAt(f.Coordinates)
 		found[f.ID] = f
 	}
 	if err := rows.Err(); err != nil {
@@ -301,10 +296,14 @@ func (s *store) detail(ctx context.Context, id string) (*detailResult, error) {
 	if s.pool == nil {
 		return nil, errors.New("source unavailable")
 	}
-	f, err := scanFacility(s.pool.QueryRow(ctx, `SELECT `+facilityFields+` FROM public.facilities WHERE source_id=$1`, id))
+	found, err := s.lookup(ctx, []string{id})
 	if err != nil {
 		return nil, err
 	}
+	if len(found) == 0 {
+		return nil, pgx.ErrNoRows
+	}
+	f := found[0]
 	rows, err := s.pool.Query(ctx, inspectionsSQL, id)
 	if err != nil {
 		return nil, err
@@ -323,6 +322,9 @@ func (s *store) detail(ctx context.Context, id string) (*detailResult, error) {
 		hash := fmt.Sprintf("%x", sha256.Sum256(data))
 		delete(record, "recordFingerprint")
 		record["contentHash"], _ = json.Marshal(hash)
+		if err := applyScorePolicy(record, f.summary); err != nil {
+			return nil, err
+		}
 		data, err = json.Marshal(record)
 		if err != nil {
 			return nil, err
@@ -333,4 +335,23 @@ func (s *store) detail(ctx context.Context, id string) (*detailResult, error) {
 		return nil, err
 	}
 	return &detailResult{Facility: f, Inspections: inspections}, nil
+}
+
+// applyScorePolicy runs after hashing, so content hashes keep identifying the source record.
+func applyScorePolicy(record map[string]json.RawMessage, s summary) error {
+	var score *float64
+	var letter *string
+	if err := json.Unmarshal(record["score"], &score); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(record["grade"], &letter); err != nil {
+		return err
+	}
+	normalized := grade(letter)
+	// An unrecognized source grade stays visible on the record but never becomes a mark.
+	if normalized != nil {
+		record["grade"], _ = json.Marshal(normalized)
+	}
+	record["scoreStatus"], _ = json.Marshal(scoreStatus(s.ID, s.Type, score, normalized))
+	return nil
 }
