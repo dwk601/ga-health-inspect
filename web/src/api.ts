@@ -1,7 +1,11 @@
-import PocketBase, { BaseAuthStore, ClientResponseError } from 'pocketbase'
+import PocketBase, { BaseAuthStore, ClientResponseError, LocalAuthStore } from 'pocketbase'
 import type { AIUsage, BrowseRequest, BrowseResponse, Detail, Facility, PointSnapshot, Snapshot } from './types'
 
-export const pb = new PocketBase('/')
+// A browser that blocks storage throws on access, so sign in then lasts for this visit only.
+function authStore() {
+  try { return new LocalAuthStore() } catch { return new BaseAuthStore() }
+}
+export const pb = new PocketBase('/', authStore())
 
 let pendingRefresh: Promise<void> | null = null
 export function refreshAuth(): Promise<void> {
@@ -58,6 +62,7 @@ export async function getPoints(signal?: AbortSignal): Promise<Snapshot> {
 const facilityCache = new Map<string, { expires: number; facility: Facility | null }>()
 
 const LOOKUP_BATCH = 20
+const PARALLEL_LOOKUPS = 4
 async function lookupBatch(ids: string[], signal: AbortSignal) {
   const response = await fetch('/api/inspect/facilities/lookup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }), signal })
   if (!response.ok) throw new Error('Place details unavailable')
@@ -67,21 +72,30 @@ async function lookupBatch(ids: string[], signal: AbortSignal) {
 export function forgetFacilities(ids: string[]) {
   for (const id of ids) facilityCache.delete(id)
 }
+function cacheFacility(id: string, facility: Facility | null) {
+  facilityCache.delete(id)
+  facilityCache.set(id, { facility, expires: Date.now() + (facility ? 300000 : 60000) })
+  if (facilityCache.size > 2000) facilityCache.delete(facilityCache.keys().next().value!)
+}
 export async function lookupFacilities(ids: string[], signal: AbortSignal) {
-  const missing = ids.filter(id => (facilityCache.get(id)?.expires ?? 0) <= Date.now())
-  if (missing.length) {
-    const batches = []
-    for (let start = 0; start < missing.length; start += LOOKUP_BATCH) batches.push(missing.slice(start, start + LOOKUP_BATCH))
-    const facilities = (await Promise.all(batches.map(batch => lookupBatch(batch, signal)))).flat()
+  const found = new Map<string, Facility | null>()
+  for (const id of ids) {
+    const cached = facilityCache.get(id)
+    if (cached && cached.expires > Date.now()) found.set(id, cached.facility)
+  }
+  const missing = ids.filter(id => !found.has(id))
+  const batches = Array.from({ length: Math.ceil(missing.length / LOOKUP_BATCH) }, (_, index) => missing.slice(index * LOOKUP_BATCH, (index + 1) * LOOKUP_BATCH))
+  for (let start = 0; start < batches.length; start += PARALLEL_LOOKUPS) {
+    const group = batches.slice(start, start + PARALLEL_LOOKUPS)
+    const facilities = new Map((await Promise.all(group.map(batch => lookupBatch(batch, signal)))).flat().map(facility => [facility.id, facility]))
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
-    const byId = new Map(facilities.map(f => [f.id, f]))
-    for (const id of missing) {
-      const facility = byId.get(id) ?? null
-      facilityCache.delete(id); facilityCache.set(id, { facility, expires: Date.now() + (facility ? 300000 : 60000) })
-      if (facilityCache.size > 2000) facilityCache.delete(facilityCache.keys().next().value!)
+    for (const id of group.flat()) {
+      const facility = facilities.get(id) ?? null
+      found.set(id, facility)
+      cacheFacility(id, facility)
     }
   }
-  return ids.flatMap(id => { const facility = facilityCache.get(id)?.facility; return facility ? [facility] : [] })
+  return ids.flatMap(id => found.get(id) ?? [])
 }
 export function aiUserId(): string {
   return pb.authStore.token && pb.authStore.record?.collectionName === 'users' ? pb.authStore.record.id : ''
