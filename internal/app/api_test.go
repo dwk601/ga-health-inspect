@@ -1170,6 +1170,36 @@ INSERT INTO public.etl_runs(started,finished,status,options,next_page) VALUES (n
 		fresh("joined build", <-late, 2113)
 		fresh("superseded build", <-early, 2113)
 
+		// Waiting is bounded: the complete snapshot in memory is served, marked stale, instead.
+		settled := func(name string, done <-chan reply) {
+			t.Helper()
+			select {
+			case r := <-done:
+				if r.err != nil || r.code != 200 || !r.stale || r.generation == "" {
+					t.Errorf("%s: want a stale snapshot, got %+v", name, r)
+				}
+			case <-time.After(2 * time.Second):
+				t.Errorf("%s: still waiting", name)
+			}
+		}
+		held = begin()
+		in(held, `LOCK TABLE public.facilities IN ACCESS EXCLUSIVE MODE`)
+		exec(generation(2114))
+		validated := send(ctx, true)
+		await(fromServer + `wait_event_type = 'Lock'`)
+		settled("browse during a blocked build", send(ctx, false))
+		commit(held)
+		fresh("build after an impatient request", <-validated, 2114)
+		func() {
+			// Every read of this view sees a newer generation, so no build can ever catch up.
+			exec(`ALTER TABLE public.etl_runs RENAME TO etl_runs_paused;
+CREATE VIEW public.etl_runs AS SELECT clock_timestamp() + interval '200 years' AS finished, 'caught_up'::text AS status;
+GRANT SELECT ON public.etl_runs TO ga_inspect_reader`)
+			defer exec(`DROP VIEW public.etl_runs; ALTER TABLE public.etl_runs_paused RENAME TO etl_runs`)
+			settled("source that never settles", send(ctx, true))
+		}()
+		fresh("settled source", <-send(ctx, true), 2114)
+
 		// The facility summary and its history come from one source snapshot.
 		held = begin()
 		in(held, `LOCK TABLE public.violations IN ACCESS EXCLUSIVE MODE`)

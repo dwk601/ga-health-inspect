@@ -28,6 +28,8 @@ import (
 const (
 	maxAge          = time.Hour
 	checkInterval   = 30 * time.Second
+	patience        = 250 * time.Millisecond
+	buildsPerCall   = 2 // a joined build may predate the newest generation; the next should not
 	firstBackoff    = 30 * time.Second
 	maxBackoff      = 5 * time.Minute
 	buildTimeout    = 10 * time.Second
@@ -46,8 +48,9 @@ type metadata struct {
 // flight is one shared piece of source work. It has its own lifetime, so a waiter that
 // leaves cannot cancel it. err may be read once done is closed.
 type flight struct {
-	done chan struct{}
-	err  error
+	done  chan struct{}
+	err   error
+	build bool
 }
 
 // snapshots owns the one active immutable snapshot and its Redis last-good copy.
@@ -56,6 +59,8 @@ type flight struct {
 // A request may be served as fresh only when they agree and the observation is recent enough
 // for it. Otherwise get takes the one missing step, checking or building, and looks again.
 // Each step has at most one flight, so requests never hold more than two source connections.
+// Waiting is bounded: a request that gives up gets the complete snapshot in memory, marked
+// stale because it is unconfirmed, while the flight finishes for later requests.
 type snapshots struct {
 	store  *store
 	client *redis.Client
@@ -112,39 +117,51 @@ func (c *snapshots) close() {
 }
 
 // get returns the snapshot to serve and whether it is stale. immediate requires the ETL
-// generation to be checked after this call instead of trusting a recent check.
+// generation to be checked after this call, however long that takes, instead of trusting a
+// recent check and losing patience.
 func (c *snapshots) get(ctx context.Context, immediate bool) (*snapshot, bool, error) {
 	since := time.Now()
 	if !immediate {
 		since = since.Add(-checkInterval)
 	}
+	builds := 0
 	for {
-		snap, stale, next, err := c.step(since)
-		if snap != nil {
-			return snap, stale, nil
-		}
+		snap, stale, next, err := c.step(since, builds)
 		if err != nil {
 			return c.fallback(ctx, err)
+		}
+		if next == nil {
+			return snap, stale, nil
+		}
+		var impatient <-chan time.Time
+		if snap != nil && !immediate {
+			impatient = time.After(patience)
 		}
 		select {
 		case <-next.done:
 			if next.err != nil {
 				return c.fallback(ctx, next.err)
 			}
+			if next.build {
+				builds++
+			}
+		case <-impatient:
+			return snap, true, nil
 		case <-ctx.Done():
 			return c.fallback(ctx, ctx.Err())
 		}
 	}
 }
 
-// step returns the validated snapshot, the flight to wait for, or why neither is possible.
-func (c *snapshots) step(since time.Time) (*snapshot, bool, *flight, error) {
+// step returns the current snapshot, if any, and the flight that must finish before it can be
+// confirmed; without a flight it is confirmed. An error means it cannot be confirmed now.
+func (c *snapshots) step(since time.Time, builds int) (*snapshot, bool, *flight, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	backingOff := time.Now().Before(c.retryAt)
 	switch {
 	case c.checkedAt.Before(since):
-		return nil, false, c.checkLocked(), nil
+		return c.current, false, c.checkLocked(), nil
 	case c.checkErr != nil:
 		return nil, false, nil, c.checkErr
 	case c.current != nil && c.current.generation == c.generation:
@@ -153,10 +170,12 @@ func (c *snapshots) step(since time.Time) (*snapshot, bool, *flight, error) {
 			c.buildLocked()
 		}
 		return c.current, c.failures > 0, nil, nil
+	case builds == buildsPerCall:
+		return nil, false, nil, errors.New("inspection source keeps changing")
 	case c.building == nil && backingOff:
 		return nil, false, nil, errors.New("inspection refresh backing off")
 	}
-	return nil, false, c.buildLocked(), nil
+	return c.current, false, c.buildLocked(), nil
 }
 
 // checkLocked joins the running generation check or starts one.
@@ -214,7 +233,7 @@ func (c *snapshots) buildLocked() *flight {
 	if c.building != nil {
 		return c.building
 	}
-	build, cold, target := &flight{done: make(chan struct{})}, c.current == nil, c.generation
+	build, cold, target := &flight{done: make(chan struct{}), build: true}, c.current == nil, c.generation
 	c.building = build
 	go func() {
 		ctx, cancel := context.WithTimeout(c.ctx, buildTimeout)
