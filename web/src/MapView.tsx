@@ -1,10 +1,37 @@
-import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { Map, MapClusterLayer, MapControls, MapMarker, MarkerContent, MapPopup, useMap } from '@/components/ui/map'
+import { Component, useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import type { ErrorEvent as MapErrorEvent } from 'maplibre-gl'
-import type { Facility, MapArea, Point } from './types'
-import type { Origin } from './useNearby'
+import { Maximize, Minus, Plus } from 'lucide-react'
+import { Map, MapMarker, MarkerContent, useMap } from '@/components/ui/map'
 import { MapFailure } from './MapFailure'
-import { facilityTitle, officialName } from './facilityName'
+import { PlaceLayers } from './PlaceLayers'
+import type { Origin } from './useNearby'
+import type { Coordinates, MapArea, Point } from './types'
+
+/** A new key moves the map once: null coordinates show the whole state, absent ones keep the view. */
+export type MapFit = { key: string; coordinates?: Coordinates[] | null }
+
+const georgiaBounds: [Coordinates, Coordinates] = [[-85.61, 30.36], [-80.84, 35.0]]
+const MOVE_DEBOUNCE_MS = 300
+const LOAD_TIMEOUT_MS = 15000
+const FIT_PADDING = 40
+
+function duration() {
+  return matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 500
+}
+
+function padding(bottomInset: number, space = FIT_PADDING) {
+  return { top: space, right: space, left: space, bottom: space + bottomInset }
+}
+
+function boundsOf(coordinates: Coordinates[]): [Coordinates, Coordinates] {
+  let [west, south] = coordinates[0]
+  let [east, north] = coordinates[0]
+  for (const [longitude, latitude] of coordinates) {
+    west = Math.min(west, longitude); east = Math.max(east, longitude)
+    south = Math.min(south, latitude); north = Math.max(north, latitude)
+  }
+  return [[west, south], [east, north]]
+}
 
 class MapErrorBoundary extends Component<{ children: ReactNode; onRetry: () => void }, { failed: boolean }> {
   state = { failed: false }
@@ -22,50 +49,66 @@ function MapLoadMonitor({ onLoaded, onFailure }: { onLoaded: () => void; onFailu
     map.on('error', onError)
     if (map.getStyle()?.layers) onLoaded()
     map.getCanvas().addEventListener('webglcontextlost', onFailure)
+    map.getCanvas().setAttribute('aria-label', 'Map. Arrow keys pan, plus and minus zoom, zero shows the whole state. Every place on the map is also in the results list.')
     return () => { map.off('style.load', onStyleLoad); map.off('error', onError); map.getCanvas().removeEventListener('webglcontextlost', onFailure) }
   }, [map, onLoaded, onFailure])
   return null
 }
 
-const georgiaBounds: [[number, number], [number, number]] = [[-85.61, 30.36], [-80.84, 35.0]]
+function useVisibleSize(onResize: () => void) {
+  const { map } = useMap()
+  const latest = useRef(onResize)
+  latest.current = onResize
+  useEffect(() => {
+    if (!map) return
+    const observer = new ResizeObserver(() => {
+      if (!map.getContainer().clientWidth || !map.getContainer().clientHeight) return
+      map.resize()
+      latest.current()
+    })
+    observer.observe(map.getContainer())
+    return () => observer.disconnect()
+  }, [map])
+}
 
-function FitView({ selected, nearby, origin, fitPoints, ready, area, reset }: { selected: string | null; nearby: boolean; origin: Origin | null; fitPoints: Point[]; ready: boolean; area: boolean; reset: number }) {
+function FitView({ fit, bottomInset, selected }: { fit: MapFit | null; bottomInset: number; selected: Point | null }) {
   const { map, isLoaded } = useMap()
   const fitted = useRef('')
-  const fittedReset = useRef(reset)
+  const moved = useRef('')
+  const wholeState = useRef(true)
+  const apply = () => {
+    if (!map || !isLoaded || !fit || fitted.current === fit.key || !map.getContainer().clientHeight) return
+    const first = !fitted.current
+    fitted.current = fit.key
+    wholeState.current = fit.coordinates === null
+    if (fit.coordinates === undefined) return
+    // A place opened from a link stays in view while the first results arrive.
+    if (first && selected) return
+    const bounds = fit.coordinates?.length ? boundsOf(fit.coordinates) : georgiaBounds
+    map.fitBounds(bounds, { padding: padding(bottomInset, fit.coordinates ? FIT_PADDING + 20 : 20), maxZoom: 13, duration: first ? 0 : duration() })
+  }
+  useEffect(apply, [map, isLoaded, fit])
+  useVisibleSize(() => {
+    apply()
+    if (map && wholeState.current && !selected) map.fitBounds(georgiaBounds, { padding: padding(bottomInset, 20), duration: 0 })
+  })
+  const longitude = selected?.coordinates[0]
+  const latitude = selected?.coordinates[1]
   useEffect(() => {
-    if (!map || !isLoaded) return
-    const fit = () => {
-      const container = map.getContainer()
-      if (!container.clientWidth || !container.clientHeight) return
-      map.resize()
-      if (area) return
-      if (!nearby && reset !== fittedReset.current) {
-        fittedReset.current = reset
-        fitted.current = `georgia-${reset}`
-        map.fitBounds(georgiaBounds, { padding: 20, duration: 0 })
-        return
-      }
-      if (selected && !nearby) return
-      const target = nearby ? origin && ready ? `nearby-${origin.sequence}-${JSON.stringify(fitPoints.map(p => [p.id, ...p.coordinates]))}` : '' : `georgia-${reset}`
-      if (!target || fitted.current === target) return
-      fitted.current = target
-      if (!nearby || !origin) map.fitBounds(georgiaBounds, { padding: 20, duration: 0 })
-      else {
-        const coordinates = [origin.coordinates, ...fitPoints.map(p => p.coordinates)]
-        const lons = coordinates.map(c => c[0]); const lats = coordinates.map(c => c[1])
-        map.fitBounds([[Math.min(...lons), Math.min(...lats)], [Math.max(...lons), Math.max(...lats)]], { padding: { top: 76, right: 60, bottom: 60, left: 60 }, maxZoom: 13, duration: 0 })
-      }
-    }
-    const observer = new ResizeObserver(fit)
-    observer.observe(map.getContainer()); fit()
-    return () => observer.disconnect()
-  }, [map, isLoaded, selected, nearby, origin, fitPoints, ready, area, reset])
+    if (!selected) { moved.current = ''; return }
+    if (!map || !isLoaded || moved.current === selected.id || longitude === undefined || latitude === undefined) return
+    moved.current = selected.id
+    wholeState.current = false
+    map.easeTo({ center: [longitude, latitude], zoom: Math.max(map.getZoom(), 12), offset: [0, -bottomInset / 2], duration: duration() })
+  }, [map, isLoaded, selected?.id, longitude, latitude])
   return null
 }
 
-function AreaMovement({ onArea, cancelKey }: { onArea: (area: MapArea) => void; cancelKey: string }) {
+/** Reports the view only after the visitor moves it, never after a programmatic fit or resize. */
+function AreaMovement({ onArea, bottomInset, cancelKey }: { onArea: (area: MapArea) => void; bottomInset: number; cancelKey: string }) {
   const { map } = useMap()
+  const latest = useRef({ onArea, bottomInset })
+  latest.current = { onArea, bottomInset }
   useEffect(() => {
     if (!map) return
     let timer: number | undefined
@@ -73,36 +116,40 @@ function AreaMovement({ onArea, cancelKey }: { onArea: (area: MapArea) => void; 
     const onMoveEnd = (event: { originalEvent?: unknown; user?: boolean }) => {
       cancel()
       if (!event.originalEvent && !event.user) return
-      const container = map.getContainer()
-      if (!container.clientWidth || !container.clientHeight) return
       timer = window.setTimeout(() => {
-        if (!container.clientWidth || !container.clientHeight) return
-        const bounds = map.getBounds(); const center = map.getCenter()
-        onArea({ bounds: [[bounds.getWest(), bounds.getSouth()], [bounds.getEast(), bounds.getNorth()]], center: [center.lng, center.lat] })
-      }, 300)
+        const { clientWidth, clientHeight } = map.getContainer()
+        const visible = clientHeight - latest.current.bottomInset
+        if (!clientWidth || visible <= 0) return
+        const southWest = map.unproject([0, visible]); const northEast = map.unproject([clientWidth, 0])
+        latest.current.onArea({ bounds: [[southWest.lng, southWest.lat], [northEast.lng, northEast.lat]] })
+      }, MOVE_DEBOUNCE_MS)
     }
     map.on('movestart', cancel); map.on('moveend', onMoveEnd)
     return () => { cancel(); map.off('movestart', cancel); map.off('moveend', onMoveEnd) }
-  }, [map, onArea, cancelKey])
+  }, [map, cancelKey])
   return null
 }
 
-function SelectedLocation({ selected, point }: { selected: string | null; point: Point | undefined }) {
-  const { map, isLoaded } = useMap()
-  const selection = useRef<{ id: string | null; moved: boolean }>({ id: null, moved: false })
-  const longitude = point?.coordinates[0]
-  const latitude = point?.coordinates[1]
+function ZoomControls({ bottomInset, onShowAll }: { bottomInset: number; onShowAll: () => void }) {
+  const { map } = useMap()
+  const fitState = () => {
+    map?.fitBounds(georgiaBounds, { padding: padding(bottomInset, 20), duration: duration() })
+    onShowAll()
+  }
   useEffect(() => {
-    if (selection.current.id !== selected) selection.current = { id: selected, moved: false }
-    if (selected && !selection.current.moved && map && isLoaded && longitude !== undefined && latitude !== undefined) {
-      selection.current.moved = true
-      map.easeTo({ center: [longitude, latitude], zoom: Math.max(map.getZoom(), 12), duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 700 })
-    }
-  }, [selected, map, isLoaded, longitude, latitude])
-  return null
+    if (!map) return
+    const canvas = map.getCanvas()
+    const onKey = (event: globalThis.KeyboardEvent) => { if (event.key === '0') fitState() }
+    canvas.addEventListener('keydown', onKey)
+    return () => canvas.removeEventListener('keydown', onKey)
+  })
+  return <div className="zoom" role="group" aria-label="Map zoom">
+    <button type="button" className="icon-action" aria-label="Zoom in" onClick={() => map?.zoomIn({ duration: duration() }, { user: true })}><Plus size={20} aria-hidden /></button>
+    <button type="button" className="icon-action" aria-label="Zoom out" onClick={() => map?.zoomOut({ duration: duration() }, { user: true })}><Minus size={20} aria-hidden /></button>
+    <button type="button" className="icon-action" aria-label="Show whole state" title="Show whole state" onClick={fitState}><Maximize size={20} aria-hidden /></button>
+  </div>
 }
 
-const clusterColors: Record<'light' | 'dark', [string, string, string]> = { light: ['#404040', '#2b2b2b', '#171717'], dark: ['#5c5c5c', '#646464', '#6b6b6b'] }
 const key = import.meta.env.VITE_CARTO_KEY as string | undefined
 function transformRequest(url: string) {
   if (key) {
@@ -114,28 +161,43 @@ function transformRequest(url: string) {
   }
   return { url }
 }
-export function MapView({ filtered, selectedPoint: point, statewidePoints, fitPoints, ready, origin, nearby, selected, onSelect, theme, detail, detailError, area, reset, onArea, cancelKey }: { filtered: boolean; selectedPoint: Point | undefined; statewidePoints: Point[]; fitPoints: Point[]; ready: boolean; origin: Origin | null; nearby: boolean; selected: string | null; onSelect: (id: string | null) => void; theme: 'light' | 'dark'; detail: Facility | null; detailError: boolean; area: boolean; reset: number; onArea: (area: MapArea) => void; cancelKey: string }) {
-  const data = useMemo<GeoJSON.FeatureCollection<GeoJSON.Point, { id: string }>>(() => ({ type: 'FeatureCollection', features: statewidePoints.map(p => ({ type: 'Feature', geometry: { type: 'Point', coordinates: p.coordinates }, properties: { id: p.id } })) }), [statewidePoints])
+
+export function MapView({ points, selected, hovered, origin, fit, bottomInset, theme, cancelKey, onSelect, onHover, onArea, onShowAll }: {
+  points: Point[]
+  selected: Point | null
+  hovered: string | null
+  origin: Origin | null
+  fit: MapFit | null
+  bottomInset: number
+  theme: 'light' | 'dark'
+  cancelKey: string
+  onSelect: (id: string) => void
+  onHover: (id: string | null) => void
+  onArea: (area: MapArea) => void
+  onShowAll: () => void
+}) {
   const [failed, setFailed] = useState(false)
   const [loaded, setLoaded] = useState(false)
   const [attempt, setAttempt] = useState(0)
-  const mapRegion = useRef<HTMLElement>(null)
+  const region = useRef<HTMLDivElement>(null)
   const onLoaded = useCallback(() => setLoaded(true), [])
   const onFailure = useCallback(() => setFailed(true), [])
-  const retry = () => { mapRegion.current?.focus(); setLoaded(false); setFailed(false); setAttempt(value => value + 1) }
+  const retry = () => { region.current?.focus(); setLoaded(false); setFailed(false); setAttempt(value => value + 1) }
   useEffect(() => {
     if (loaded) return
-    const timer = window.setTimeout(() => setFailed(true), 15000)
+    const timer = window.setTimeout(() => setFailed(true), LOAD_TIMEOUT_MS)
     return () => window.clearTimeout(timer)
   }, [loaded, attempt])
-  return <section ref={mapRegion} className="map-area" aria-label={filtered ? 'Map of shown search results' : 'Facility map'} tabIndex={-1}><MapErrorBoundary key={attempt} onRetry={retry}>{failed ? <MapFailure onRetry={retry} /> : <Map bounds={georgiaBounds} fitBoundsOptions={{ padding: 20 }} theme={theme} transformRequest={transformRequest}>
-    <MapLoadMonitor onLoaded={onLoaded} onFailure={onFailure} />
-    <AreaMovement onArea={onArea} cancelKey={cancelKey} />
-    <FitView selected={selected} nearby={nearby} origin={origin} fitPoints={fitPoints} ready={ready} area={area} reset={reset} />
-    <MapClusterLayer data={data} clusterColors={clusterColors[theme]} pointColor={theme === 'dark' ? '#fafafa' : '#171717'} onPointClick={feature => onSelect(feature.properties.id)} />
-    {nearby && origin && <MapMarker longitude={origin.coordinates[0]} latitude={origin.coordinates[1]}><MarkerContent className="origin-marker-container"><span className="origin-marker" role="img" aria-label="Your location"><span aria-hidden="true">◆</span> You</span></MarkerContent></MapMarker>}
-    <SelectedLocation selected={selected} point={point} />
-    <MapControls position="bottom-right" showZoom />
-    {point && <MapPopup longitude={point.coordinates[0]} latitude={point.coordinates[1]} onClose={() => onSelect(null)} closeButton closeOnClick={false} focusAfterOpen={false}><div className="map-popup">{detail ? <><strong>{facilityTitle(detail)}</strong>{officialName(detail) && <p>Listed as {officialName(detail)}</p>}<p>Inspection score: {detail.lastInspectionScore ?? 'Not available'}</p></> : <p>{detailError ? 'Facility details unavailable.' : 'Loading facility…'}</p>}</div></MapPopup>}
-  </Map>}</MapErrorBoundary></section>
+  // Escape belongs to the panels, not the map.
+  const keepEscape = (event: KeyboardEvent) => { if (event.key === 'Escape') event.preventDefault() }
+  return <div ref={region} className="map-area" tabIndex={-1} onKeyDown={keepEscape}>
+    <MapErrorBoundary key={attempt} onRetry={retry}>{failed ? <MapFailure onRetry={retry} /> : <Map bounds={georgiaBounds} fitBoundsOptions={{ padding: 20 }} theme={theme} transformRequest={transformRequest} dragRotate={false} pitchWithRotate={false}>
+      <MapLoadMonitor onLoaded={onLoaded} onFailure={onFailure} />
+      <AreaMovement onArea={onArea} bottomInset={bottomInset} cancelKey={cancelKey} />
+      <FitView fit={fit} bottomInset={bottomInset} selected={selected} />
+      <PlaceLayers points={points} selected={selected} hovered={hovered} onSelect={onSelect} onHover={onHover} />
+      {origin && <MapMarker longitude={origin.coordinates[0]} latitude={origin.coordinates[1]}><MarkerContent><span className="origin-marker" role="img" aria-label="Your location">You</span></MarkerContent></MapMarker>}
+      <ZoomControls bottomInset={bottomInset} onShowAll={onShowAll} />
+    </Map>}</MapErrorBoundary>
+  </div>
 }

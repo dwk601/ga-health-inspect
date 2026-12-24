@@ -1,5 +1,5 @@
 import PocketBase, { BaseAuthStore, ClientResponseError } from 'pocketbase'
-import type { AIUsage, Detail, Facility, Snapshot, SearchFilters } from './types'
+import type { AIUsage, BrowseRequest, BrowseResponse, Detail, Facility, PointSnapshot, Snapshot } from './types'
 
 export const pb = new PocketBase('/')
 
@@ -19,48 +19,53 @@ export function refreshAuth(): Promise<void> {
   }
   return pendingRefresh
 }
+/** `code` is the server's error string, such as snapshot_changed. */
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code = '') {
+    super(message)
+  }
+}
 async function get<T>(url: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, { signal })
-  if (!response.ok) throw new Error(response.status === 404 ? 'This facility could not be found.' : 'Inspection data is unavailable. Please try again.')
+  if (!response.ok) throw new ApiError(response.status === 404 ? 'This facility could not be found.' : 'Inspection data is unavailable. Please try again.', response.status)
   return response.json() as Promise<T>
 }
-export async function getPoints(): Promise<{ snapshot: Snapshot; stale: boolean }> {
-  const response = await fetch('/api/inspect/points')
-  if (!response.ok) throw new Error('Map data is unavailable. You can still search the directory.')
-  const snapshot = await response.json() as Snapshot
-  snapshot.generatedAt = response.headers.get('X-Inspection-Generated-At') || null
-  return { snapshot, stale: response.headers.get('X-Inspection-Stale') === 'true' }
+const browseErrors: Record<string, string> = {
+  invalid_request: 'This search could not be read. Check the filters and try again.',
+  invalid_filters: 'These filters are not valid. Change or reset them.',
+  nearby_requires_location: 'Nearby search needs your location. Try Near me again, or browse all Georgia.',
+  request_too_large: 'This search is too long. Shorten the text filters.',
 }
-const searchCache = new Map<string, { expires: number; data: { facilities: Facility[] } }>()
+export async function browse(request: BrowseRequest, signal: AbortSignal): Promise<BrowseResponse> {
+  const response = await fetch('/api/inspect/browse', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(request), signal })
+  if (!response.ok) {
+    const code = await response.json().then((body: { error?: string }) => body.error ?? '', () => '')
+    const message = response.status === 429 ? 'Too many requests. Please wait a moment and try again.' : browseErrors[code] ?? 'Inspection data is unavailable. Please try again.'
+    throw new ApiError(message, response.status, code)
+  }
+  return response.json() as Promise<BrowseResponse>
+}
+export async function getPoints(signal?: AbortSignal): Promise<Snapshot> {
+  const response = await fetch('/api/inspect/points', { signal })
+  if (!response.ok) throw new ApiError('Map data is unavailable. You can still search the directory.', response.status)
+  const snapshot = await response.json() as PointSnapshot
+  return {
+    ...snapshot,
+    generatedAt: response.headers.get('X-Inspection-Generated-At'),
+    stale: response.headers.get('X-Inspection-Stale') === 'true',
+  }
+}
 const facilityCache = new Map<string, { expires: number; facility: Facility | null }>()
 
-export async function search(q: string, permit: string, sort: string, signal: AbortSignal, filters?: SearchFilters, origin?: [number, number]) {
-  const params = new URLSearchParams({ q, permit, sort, name: filters?.name ?? '', address: filters?.address ?? '', minScore: filters?.minScore ?? '', maxScore: filters?.maxScore ?? '' })
-  const key = JSON.stringify([params.toString(), origin ?? null, origin ? filters?.radius || '25' : null])
-  const cached = searchCache.get(key)
-  if (cached && cached.expires > Date.now()) return cached.data
-  let data: { facilities: Facility[] }
-  if (origin) {
-    const response = await fetch('/api/inspect/search/nearby', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal, body: JSON.stringify({ coordinates: origin, filters: { q, permit, sort, name: filters?.name ?? '', address: filters?.address ?? '', minScore: filters?.minScore ? Number(filters.minScore) : null, maxScore: filters?.maxScore ? Number(filters.maxScore) : null, radius: Number(filters?.radius || 25) } }) })
-    if (!response.ok) throw new Error('Nearby search is unavailable. Check your filters or try again.')
-    data = await response.json() as { facilities: Facility[] }
-  } else data = await get<{ facilities: Facility[] }>(`/api/inspect/search?${params}`, signal)
-  if (!signal.aborted) {
-    searchCache.delete(key); searchCache.set(key, { expires: Date.now() + 300000, data })
-    if (searchCache.size > 20) searchCache.delete(searchCache.keys().next().value!)
-  }
-  return data
-}
 const LOOKUP_BATCH = 20
 async function lookupBatch(ids: string[], signal: AbortSignal) {
   const response = await fetch('/api/inspect/facilities/lookup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ids }), signal })
   if (!response.ok) throw new Error('Place details unavailable')
   return (await response.json() as { facilities: Facility[] }).facilities
 }
-export function cachedFacilities(ids: string[]): Facility[] | null {
-  const now = Date.now()
-  if (ids.some(id => (facilityCache.get(id)?.expires ?? 0) <= now)) return null
-  return ids.flatMap(id => { const facility = facilityCache.get(id)?.facility; return facility ? [facility] : [] })
+/** Drops cached lookups so a retry asks the server again. */
+export function forgetFacilities(ids: string[]) {
+  for (const id of ids) facilityCache.delete(id)
 }
 export async function lookupFacilities(ids: string[], signal: AbortSignal) {
   const missing = ids.filter(id => (facilityCache.get(id)?.expires ?? 0) <= Date.now())
