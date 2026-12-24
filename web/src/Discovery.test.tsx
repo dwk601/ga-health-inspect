@@ -87,7 +87,8 @@ test('the list and map follow the newest version, and Back undoes one step at a 
   let locate = () => {}
   const lowered = { ...alder, lastInspectionScore: 63, lastInspectionGrade: 'U' as const }
   const raised = { ...alder, lastInspectionScore: 76, lastInspectionGrade: 'C' as const }
-  const listings: Record<string, Facility> = { v1: alder, v2: lowered, v3: raised }
+  const listings: Record<string, Facility> = { v1: alder, v2: lowered, v3: raised, v4: raised }
+  let detailDown = false
   let live: Facility = lowered
   history.replaceState(null, '', '/')
   vi.stubGlobal('isSecureContext', true)
@@ -110,6 +111,7 @@ test('the list and map follow the newest version, and Back undoes one step at a 
       return Response.json(body, { headers: { 'X-Inspection-Generated-At': generatedAt } })
     }
     const id = path.split('/').pop()
+    if (path.startsWith('/api/inspect/facilities/') && detailDown) return new Response(null, { status: 503 })
     if (path.startsWith('/api/inspect/facilities/')) return Response.json({ facility: id === 'alder' ? live : birch, inspections: [], community: { ratingAverage: null, ratingCount: 0 } })
     return Response.json({ page: 1, perPage: 500, totalPages: 1, totalItems: 0, items: [] })
   }))
@@ -141,12 +143,25 @@ test('the list and map follow the newest version, and Back undoes one step at a 
   await waitFor(() => expect(screen.queryByText(/Updating the map/)).toBeNull())
   const openPlace = within(screen.getByRole('complementary', { name: 'Place detail' }))
   await openPlace.findByText(/^Grade C, score 76$/i)
+
+  version = 'v4'
+  detailDown = true
   await visitor.click(gradeA)
+  await openPlace.findByText(/could not be refreshed/)
+  expect(openPlace.getByText(/^Grade C, score 76$/i)).toBeTruthy()
+  await act(async () => releasePoints())
+  detailDown = false
+  await visitor.click(openPlace.getByRole('button', { name: 'Try again' }))
+  await waitFor(() => expect(openPlace.queryByText(/could not be refreshed/)).toBeNull())
 
   await visitor.click(await row(/^Birch Diner/))
   await screen.findByRole('heading', { name: 'Birch Diner' })
   live = lowered
+  detailDown = true
   history.back()
+  await screen.findByRole('heading', { name: 'Place unavailable' })
+  detailDown = false
+  await visitor.click(screen.getByRole('button', { name: 'Try again' }))
   await screen.findByRole('heading', { name: 'Alder Cafe' })
   await screen.findByText(/show different records/)
   live = raised
