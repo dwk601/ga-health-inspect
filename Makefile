@@ -9,7 +9,7 @@ SERVICE_URLS = DATABASE_URL="postgres://ga_inspect_reader:scratch-reader-only@12
 image:
 	docker build --build-arg VITE_CARTO_KEY="$${VITE_CARTO_KEY:-}" -t ga-health-inspect:local .
 smoke: require-project
-	PROJECT=$(PROJECT) bash scripts/smoke.sh
+	PROJECT=$(PROJECT) bash scripts/smoke.sh $(SMOKE_IMAGE)
 setup:
 	npm --prefix web ci
 frontend:
@@ -18,7 +18,7 @@ build: frontend
 	go build -o server .
 test: frontend require-project
 	@pgport=$$($(COMPOSE) port postgres 5432 | awk -F: '{print $$NF}'); redisport=$$($(COMPOSE) port redis 6379 | awk -F: '{print $$NF}'); \
-	$(SERVICE_URLS) go test $(GO_PACKAGES) $(if $(TEST),-run '$(TEST)',)
+	$(SERVICE_URLS) go test -count=1 $(GO_PACKAGES) $(if $(TEST),-run '$(TEST)',)
 vet: frontend
 	go vet $(GO_PACKAGES)
 check: frontend require-project
@@ -26,7 +26,7 @@ check: frontend require-project
 	npm --prefix web test
 	go vet $(GO_PACKAGES)
 	@pgport=$$($(COMPOSE) port postgres 5432 | awk -F: '{print $$NF}'); redisport=$$($(COMPOSE) port redis 6379 | awk -F: '{print $$NF}'); \
-	$(SERVICE_URLS) go test $(GO_PACKAGES)
+	$(SERVICE_URLS) go test -count=1 $(GO_PACKAGES)
 dev-api: build require-project
 	@set -e; \
 	if [ -f .env.local ]; then set -a; source .env.local; set +a; fi; \

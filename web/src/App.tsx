@@ -1,322 +1,47 @@
-import { Component, Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { flushSync } from 'react-dom'
-import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?url'
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import type { RecordModel } from 'pocketbase'
-import { LocateFixed, Moon, Search, Sun, X } from 'lucide-react'
 import { useShortcut } from '@ui-sdk/react/shortcuts'
-import { Toggle, ToggleGroup } from '@ui-sdk/react/toggle'
-import { LIST_LIMIT, useNearby } from './useNearby'
-import { pb, getPoints, getDetail, search, refreshAuth } from './api'
-import { MapFailure } from './MapFailure'
-import { FacilityList } from './FacilityList'
-import { FacilityDetail } from './FacilityDetail'
-import { ComparisonTray, FacilityCompare, useComparison } from './FacilityCompare'
-import { facilityLabel } from './facilityName'
-import { DiscoveryFilters } from './DiscoveryFilters'
-import { AIUsageProvider } from './AIUsage'
+import { Toast, ToastAction, ToastClose, ToastRegion, ToastTitle } from '@ui-sdk/react/toast'
+import { X } from 'lucide-react'
+import { pb, refreshAuth } from './api'
 import { AccountLink } from './AccountLink'
-import type { Detail, Facility, MapArea, Snapshot, SearchFilters, SearchIntent, ComparisonSelection } from './types'
+import { AIUsageProvider } from './AIUsage'
+import { AuthDialog } from './AuthDialog'
+import { withoutFilters } from './DiscoveryFilters'
+import { FacilityCompare } from './FacilityCompare'
+import { FacilityDetail } from './FacilityDetail'
+import { distanceMiles } from './geolocation'
+import { GradeHelp } from './GradeHelp'
+import { MapPanel } from './MapPanel'
+import type { MapFit } from './MapView'
+import { MoreFilters } from './MoreFilters'
+import { readPreference, useTheme, writePreference } from './preferences'
+import { ResultsPanel } from './ResultsPanel'
+import { SavedPlaces } from './SavedPlaces'
+import { SearchBox, type AreaKind } from './SearchBox'
+import { TopBar } from './TopBar'
+import { useBrowse } from './useBrowse'
+import { useDetail } from './useDetail'
+import { useFocusReturn } from './useFocusReturn'
+import { useNearby } from './useNearby'
+import { useSaved } from './useSaved'
+import { useWorkspace } from './useWorkspace'
+import { useSheetHeights, WorkspaceSheet, type Snap } from './WorkspaceSheet'
+import type { BrowseFilters, BrowseScope, Facility, MapArea, Point, SearchIntent, Summary } from './types'
 
-const createMapView = () => lazy(async () => {
-  const { setWorkerUrl } = await import('maplibre-gl')
-  setWorkerUrl(workerUrl)
-  const { MapView } = await import('./MapView')
-  return { default: MapView }
-})
+const PHONE = '(max-width: 760px)'
+const DEFAULT_RADIUS = 25
 
-const createAuthPanel = () => lazy(() => import('./AuthPanel').then(({ AuthPanel }) => ({ default: AuthPanel })))
-
-function AuthImportFallback({ failed = false, onClose, onRetry }: { failed?: boolean; onClose: () => void; onRetry?: () => void }) {
-  return <section className="auth-panel" aria-labelledby="auth-loading-title">
-    <div className="section-heading"><h2 id="auth-loading-title">Sign in</h2><button type="button" className="icon-button" onClick={onClose} aria-label="Close" autoFocus><X size={18} /></button></div>
-    <p role={failed ? 'alert' : 'status'}>{failed ? 'Could not load sign in. Try again.' : 'Loading sign in…'}</p>
-    {failed && <button type="button" className="primary block" onClick={onRetry}>Try again</button>}
-  </section>
+function usePhone() {
+  return useSyncExternalStore(change => {
+    const media = matchMedia(PHONE)
+    media.addEventListener('change', change)
+    return () => media.removeEventListener('change', change)
+  }, () => matchMedia(PHONE).matches)
 }
 
-class AuthImportBoundary extends Component<{ children: ReactNode; onClose: () => void; onRetry: () => void }, { failed: boolean }> {
-  state = { failed: false }
-  static getDerivedStateFromError() { return { failed: true } }
-  render() { return this.state.failed ? <AuthImportFallback failed onClose={this.props.onClose} onRetry={this.props.onRetry} /> : this.props.children }
-}
-
-class MapImportBoundary extends Component<{ children: ReactNode; onRetry: () => void }, { failed: boolean }> {
-  state = { failed: false }
-  static getDerivedStateFromError() { return { failed: true } }
-  render() { return this.state.failed ? <MapFailure onRetry={this.props.onRetry} /> : this.props.children }
-}
-
-function comparisonFromURL() {
-  return [...new Set((new URLSearchParams(location.search).get('compare') ?? '').split(',').filter(id => id && id.length <= 500 && !id.includes('\u0000')))].slice(0, 3)
-}
-
-function selectedFromURL() {
-  const match = location.pathname.match(/^\/facilities\/(.+)$/)
-  try { return match ? decodeURIComponent(match[1]) : null } catch { return null }
-}
-
-function useMapData() {
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
-  const [mapMessage, setMapMessage] = useState('')
-  const [pointsVersion, setPointsVersion] = useState(0)
-  const [pointsLoading, setPointsLoading] = useState(true)
-
-  useEffect(() => {
-    setPointsLoading(true)
-    getPoints().then(({ snapshot: data, stale }) => {
-      setSnapshot(data)
-      const generated = data.generatedAt && !Number.isNaN(Date.parse(data.generatedAt)) ? ` from ${new Date(data.generatedAt).toLocaleString()}` : ''
-      setMapMessage(stale ? `Showing an older map snapshot${generated} because the inspection source is unavailable.` : '')
-    }).catch(error => setMapMessage(error.message)).finally(() => setPointsLoading(false))
-  }, [pointsVersion])
-  return { snapshot, mapMessage, pointsLoading, retryPoints: () => setPointsVersion(v => v + 1) }
-}
-
-function useStatewideSearch(query: string, permit: string, sort: string, paused: boolean, filters: SearchFilters) {
-  const [facilities, setFacilities] = useState<Facility[]>([])
-  const [searchMessage, setSearchMessage] = useState('')
-  const [searching, setSearching] = useState(true)
-  useEffect(() => {
-    if (paused) return
-    const controller = new AbortController()
-    setSearching(true)
-    const timer = setTimeout(() => {
-      search(query, permit, sort, controller.signal, filters).then(data => {
-        setFacilities(data.facilities)
-        setSearchMessage('')
-        setSearching(false)
-      }).catch(error => {
-        if (error.name === 'AbortError') return
-        setSearchMessage(error.message)
-        setSearching(false)
-      })
-    }, 250)
-    return () => { clearTimeout(timer); controller.abort() }
-  }, [query, permit, sort, paused, filters])
-
-  return { facilities, searchMessage, searching }
-}
-
-function BrandMark() {
-  return <svg width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-    <mask id="brand-mark-check"><rect width="24" height="24" fill="#fff" /><path d="m8.6 9.6 2.4 2.4 4.4-4.6" fill="none" stroke="#000" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" /></mask>
-    <path mask="url(#brand-mark-check)" fill="currentColor" d="M12 1.75a7.75 7.75 0 0 0-7.75 7.75c0 5.6 6.4 11.9 7.05 12.53a1 1 0 0 0 1.4 0c.65-.63 7.05-6.93 7.05-12.53A7.75 7.75 0 0 0 12 1.75Z" />
-  </svg>
-}
-
-function Header({ theme, toggleTheme, user, auth, setAuth, home, accountRef }: {
-  theme: 'light' | 'dark'; toggleTheme: () => void; user: RecordModel | null
-  auth: boolean; setAuth: (value: boolean) => void; home: () => void; accountRef: React.RefObject<HTMLButtonElement | null>
-}) {
-  return <header className="topbar">
-    <a href="/" className="brand" onClick={e => { e.preventDefault(); home() }}>
-      <span className="brand-icon"><BrandMark /></span>
-      <span>GA <b>Inspect</b><small>by gongu</small></span>
-    </a>
-    <div className="header-actions">
-      <button className="icon-button" onClick={toggleTheme} aria-label={theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme'}>{theme === 'dark' ? <Sun size={18} /> : <Moon size={18} />}</button>
-      {user ? <><span className="user-name">{user.name}</span><button ref={accountRef} onClick={() => pb.authStore.clear()}>Sign out</button></> : <button ref={accountRef} className="primary" aria-expanded={auth} onClick={() => setAuth(!auth)}>Sign in</button>}
-    </div>
-  </header>
-}
-
-const RESULT_LIMIT = 100
-
-function resultSummary(count: number, searching: boolean, sort: string) {
-  if (searching) return 'Searching…'
-  if (count >= RESULT_LIMIT && sort) return `${sort === 'score-asc' ? 'Lowest' : 'Top'} ${RESULT_LIMIT} by inspection score`
-  if (count >= RESULT_LIMIT) return `First ${RESULT_LIMIT} facilities, refine to narrow`
-  return `${count} ${count === 1 ? 'facility' : 'facilities'}`
-}
-
-type Nearby = ReturnType<typeof useNearby>
-
-function nearbyStatus(nearby: Nearby, snapshot: Snapshot | null, pointsLoading: boolean, permit: string, area: MapArea | null) {
-  const accuracy = nearby.origin && nearby.origin.accuracy > 1000 ? ' Your location is approximate; results may be less precise.' : ''
-  if (nearby.locating) return { text: 'Finding your location…', error: false }
-  if (nearby.error) return { text: nearby.error, error: true }
-  if (!snapshot) return { text: pointsLoading ? 'Loading map data…' : 'Map data is unavailable.', error: !pointsLoading }
-  if (nearby.loading) return { text: `Loading place details…${accuracy}`, error: false }
-  if (nearby.lookupError) return { text: `${nearby.lookupError}${accuracy}`, error: true }
-  if (area) {
-    const missing = nearby.missing ? ` ${nearby.missing} ${nearby.missing === 1 ? 'place is' : 'places are'} missing details.` : ''
-    const shown = nearby.candidates.length
-    return { text: nearby.areaCount > shown ? `Showing ${shown} of ${nearby.areaCount} places spread across this area.${missing}` : nearby.areaCount ? `${nearby.areaCount} ${nearby.areaCount === 1 ? 'place' : 'places'} in this area.${missing}` : 'No places in this map area.', error: false }
-  }
-  if (!nearby.candidates.length) return { text: `No places found within ${nearby.radius} miles${permit ? ' for this type' : ''}.${accuracy}`, error: false }
-  const missing = nearby.missing ? ` ${nearby.missing} nearby ${nearby.missing === 1 ? 'place is' : 'places are'} missing details and not shown.` : ''
-  return { text: `${nearby.facilities.length} nearby ${nearby.facilities.length === 1 ? 'place' : 'places'} shown.${missing}${accuracy}`, error: false }
-}
-
-function NearbyStatus({ status }: { status: ReturnType<typeof nearbyStatus> }) {
-  return <p>{status.text}</p>
-}
-
-function NearbyResults({ nearby, facilities, snapshot, pointsLoading, status, restoreId, onRestored, select, startNearby, leave, retryPoints, focusNear, area, comparison }: {
-  comparison: ComparisonSelection
-  nearby: Nearby; facilities: Facility[]; snapshot: Snapshot | null; pointsLoading: boolean; status: ReturnType<typeof nearbyStatus>; area: boolean
-  restoreId: string | null; onRestored: () => void; select: (id: string) => void; startNearby: () => void; leave: () => void; retryPoints: () => void; focusNear: () => void
-}) {
-  const retry = (action: () => void) => { focusNear(); action() }
-  function results() {
-    if (nearby.error) return <div className="empty">{nearby.canLocate && <button onClick={() => retry(startNearby)}>Try again</button>} <button onClick={leave}>Browse all Georgia</button></div>
-    if (!nearby.locating && !snapshot && !pointsLoading) return <div className="empty"><button onClick={() => retry(retryPoints)}>Retry map data</button></div>
-    if (nearby.loading) return <div className="nearby-loading">{nearby.candidates.map(c => <div key={c.point.id} className="loading-row" aria-hidden="true" />)}</div>
-    if (nearby.lookupError) return <div className="empty"><button onClick={() => retry(nearby.retry)}>Try again</button></div>
-    if (snapshot && !nearby.locating && !nearby.candidates.length) return <div className="empty"><button onClick={leave}>Search all Georgia</button></div>
-    if (nearby.facilities.length) return <>
-      <FacilityList comparison={comparison} facilities={facilities} distances={nearby.origin ? nearby.distances : undefined} restoreId={restoreId} onRestored={onRestored} onSelect={select} />
-      {area && (nearby.loadingMore || nearby.areaCount > nearby.candidates.length) && <div className="show-more"><button onClick={nearby.showMore} disabled={nearby.loadingMore}>{nearby.loadingMore ? 'Loading…' : `Show ${Math.min(LIST_LIMIT, nearby.areaCount - nearby.candidates.length)} more`}</button></div>}
-    </>
-    return null
-  }
-  return <>
-    <p className="nearby-description">{area ? 'Places visible in the map area. Distances are straight-line, not travel distances.' : `Within ${nearby.radius} miles, up to ${LIST_LIMIT} places. Distances are straight-line, not travel distances.`}</p>
-    <div className="nearby-status"><NearbyStatus status={status} /></div>
-    {results()}
-  </>
-}
-
-function Directory({ query, setQuery, permit, setPermit, sort, setSort, snapshot, facilities, searchMessage, searching, restoreId, onRestored, select, nearby, startNearby, mapMessage, pointsLoading, retryPoints, status, area, leaveArea, skipToMap, discovery, comparison }: {
-  comparison: ComparisonSelection
-  discovery: ReactNode
-  query: string; setQuery: (value: string) => void; permit: string; setPermit: (value: string) => void; sort: string; setSort: (value: string) => void
-  snapshot: Snapshot | null; facilities: Facility[]; searchMessage: string; searching: boolean; restoreId: string | null; onRestored: () => void; select: (id: string) => void
-  nearby: Nearby; startNearby: () => void; mapMessage: string; pointsLoading: boolean; retryPoints: () => void; status: ReturnType<typeof nearbyStatus>; area: boolean; leaveArea: () => void; skipToMap: () => void
-}) {
-  const local = nearby.active || area
-  const choices = local ? nearby.permitChoices : snapshot?.permitChoices ?? []
-  const permitChoices = permit && !choices.includes(permit) ? [...choices, permit] : choices
-  const displayed = useMemo(() => {
-    if (!sort) return nearby.facilities
-    return [...nearby.facilities].sort((a, b) => {
-      const x = a.lastInspectionScore, y = b.lastInspectionScore
-      if (x == null) return y == null ? 0 : 1
-      if (y == null) return -1
-      return sort === 'score-asc' ? x - y : y - x
-    })
-  }, [nearby.facilities, sort])
-  const nearButton = useRef<HTMLButtonElement>(null)
-  const typeFilter = useRef<HTMLDivElement | null>(null)
-  const typeFilterRef = useCallback((node: HTMLDivElement | null) => {
-    if (!node && typeFilter.current?.contains(document.activeElement)) document.querySelector<HTMLInputElement>('#search')?.focus()
-    typeFilter.current = node
-  }, [])
-  const focusNear = () => nearButton.current?.focus()
-  const leave = () => { focusNear(); leaveArea() }
-  const hasList = nearby.active || area ? nearby.facilities.length > 0 && !nearby.loading && !nearby.error && !nearby.lookupError : !searchMessage && (!searching || facilities.length > 0)
-  useLayoutEffect(() => {
-    if (restoreId && !hasList) {
-      document.querySelector<HTMLInputElement>('#search')?.focus()
-      onRestored()
-    }
-  }, [restoreId, hasList, onRestored])
-  return <>
-    <div className="directory-head">
-      <div className="search-header">
-        <h1>Find a place</h1>
-        <p className="discovery-intro">Explore inspections and hear from visitors.</p>
-        <div className="search-field">
-          <Search size={18} aria-hidden />
-          <input id="search" type="search" aria-label="Search by name, address, or ID" value={query} onChange={e => setQuery(e.target.value)} placeholder="Search all Georgia" autoComplete="off" />
-        </div>
-        <div className="discovery-actions"><button ref={nearButton} className="primary near-button" onClick={nearby.locating ? nearby.exit : startNearby}><LocateFixed size={17} aria-hidden />{nearby.locating ? 'Cancel locating' : 'Near me'}</button>{(nearby.active || area) && <button onClick={leave}>All Georgia</button>}</div>
-        {discovery}
-      </div>
-    </div>
-    <div className="list-filters">
-      {(permitChoices.length >= 2 || permit) && <div ref={typeFilterRef} className={permit ? 'filtered' : undefined}><label htmlFor="permit">Permit type</label><select id="permit" value={permit} onChange={e => setPermit(e.target.value)}><option value="">All types</option>{permitChoices.map(p => <option key={p} value={p}>{p}</option>)}</select></div>}
-      <div><label htmlFor="sort">Sort</label><select id="sort" value={sort} onChange={e => setSort(e.target.value)}><option value="">{area ? 'Default' : nearby.active ? 'Nearest' : query.trim() ? 'Best match' : 'Name'}</option><option value="score-desc">Highest score</option><option value="score-asc">Lowest score</option></select></div>
-    </div>
-    <div className="results-heading"><span role={local ? undefined : 'status'}>{area ? 'Places in this map area' : nearby.active ? 'Nearby places' : searchMessage ? 'Search unavailable' : resultSummary(facilities.length, searching, sort)}</span></div>
-    {hasList && (local || facilities.length > 0) && <button className="skip-link" onClick={skipToMap}>{comparison.ids.length >= 2 ? 'Skip to comparison' : 'Skip to map'}</button>}
-    {area && sort && <p className="directory-notice">Score sorting reorders the shown places only.</p>}
-    {(nearby.active || area) && snapshot && mapMessage && <p className="directory-notice">{mapMessage}</p>}
-    {nearby.active || area ? <NearbyResults comparison={comparison} area={area} nearby={nearby} facilities={displayed} snapshot={snapshot} pointsLoading={pointsLoading} status={status} restoreId={restoreId} onRestored={onRestored} select={select} startNearby={startNearby} leave={leave} retryPoints={retryPoints} focusNear={focusNear} /> : searchMessage ? <p className="empty" role="alert">{searchMessage}</p> : searching && !facilities.length ? null : <FacilityList comparison={comparison} facilities={facilities} restoreId={restoreId} onRestored={onRestored} onSelect={select} />}
-  </>
-}
-
-export default function App() {
-  const [path, setPath] = useState(location.pathname)
-  const [selected, setSelected] = useState<string | null>(selectedFromURL)
-  const [compareIDs, setCompareIDs] = useState<string[]>(comparisonFromURL)
-  const comparisonData = useComparison(compareIDs)
-  const comparing = compareIDs.length >= 2
-  const [restoreId, setRestoreId] = useState<string | null>(null)
-  const [detailState, setDetailState] = useState<{ id: string; detail: Detail | null; error: string } | null>(null)
-  const [detailVersion, setDetailVersion] = useState(0)
-  const loadDetail = useCallback(() => setDetailVersion(v => v + 1), [])
-  useEffect(() => {
-    if (!selected) return
-    let active = true
-    getDetail(selected).then(detail => { if (active) setDetailState({ id: selected, detail, error: '' }) }).catch(error => { if (active) setDetailState({ id: selected, detail: null, error: error.message }) })
-    return () => { active = false }
-  }, [selected, detailVersion])
-  const currentDetail = detailState?.id === selected ? detailState : null
-  const [query, setQuery] = useState('')
-  const [permit, setPermit] = useState('')
-  const [sort, setSort] = useState('')
-  const [filters, setFilters] = useState<SearchFilters>({ name: '', address: '', minScore: '', maxScore: '', radius: '25' })
-  const constrained = !!(query.trim() || permit || sort || filters.name || filters.address || filters.minScore || filters.maxScore)
-  const { snapshot, mapMessage, pointsLoading, retryPoints } = useMapData()
-  const [area, setArea] = useState<MapArea | null>(null)
-  const [reset, setReset] = useState(0)
-  const [movementVersion, setMovementVersion] = useState(0)
-  const nearby = useNearby(snapshot, permit, area, filters, sort)
-  const { facilities, searchMessage, searching } = useStatewideSearch(query, permit, sort, nearby.active || !!area, filters)
-  const points = useMemo(() => {
-    if (nearby.active && !nearby.origin) return (snapshot?.points || []).filter(p => !permit || p.permitType === permit)
-    if (nearby.active && !area) return nearby.candidates.map(c => c.point)
-    if (constrained && !area) return facilities.flatMap(f => f.coordinates ? [{ id: f.id, permitType: f.permitType, coordinates: f.coordinates }] : [])
-    return (snapshot?.points || []).filter(p => !permit || p.permitType === permit)
-  }, [snapshot, permit, constrained, area, facilities, nearby.active, nearby.origin, nearby.candidates])
-  const fitPoints = useMemo(() => nearby.fitCandidates.map(c => c.point), [nearby.fitCandidates])
-  const clearArea = () => { setArea(null); setMovementVersion(v => v + 1) }
-  const leaveArea = () => { clearArea(); if (area || nearby.active) setReset(v => v + 1); nearby.exit() }
-  const startNearby = () => { clearArea(); setRestoreId(null); setQuery(''); nearby.locate() }
-  const updateQuery = (value: string) => { clearArea(); if (nearby.active) nearby.exit(); setQuery(value) }
-  const onArea = useCallback((next: MapArea) => { if (!(query.trim() || sort || filters.name || filters.address || filters.minScore || filters.maxScore) && !nearby.locating && (!nearby.active || nearby.origin)) setArea(next) }, [query, sort, filters, nearby.locating, nearby.active, nearby.origin])
-  const onRestored = useCallback(() => setRestoreId(null), [])
-  const status = nearbyStatus(nearby, snapshot, pointsLoading, permit, area)
-  const selectedPoint = useMemo(() => {
-    const facility = currentDetail?.detail?.facility
-    return facility?.coordinates ? { id: facility.id, permitType: facility.permitType, coordinates: facility.coordinates } : snapshot?.points.find(p => p.id === selected)
-  }, [snapshot, selected, currentDetail])
+function useUser() {
   const [user, setUser] = useState<RecordModel | null>(pb.authStore.record)
-  const [initialRecovery, setInitialRecovery] = useState(() => new URLSearchParams(location.search).get('resend') === 'verification')
-  const [auth, setAuth] = useState(initialRecovery)
-  const [LazyAuthPanel, setLazyAuthPanel] = useState(createAuthPanel)
-  const [authAttempt, setAuthAttempt] = useState(0)
-  const retryAuthImport = () => { setLazyAuthPanel(createAuthPanel()); setAuthAttempt(n => n + 1) }
-  useEffect(() => {
-    if (!initialRecovery) return
-    const url = new URL(location.href)
-    url.searchParams.delete('resend')
-    history.replaceState(history.state, '', url)
-  }, [initialRecovery])
-  const [mobileMap, setMobileMap] = useState(() => !selectedFromURL() && (history.state?.pane ? history.state.pane !== 'list' : comparisonFromURL().length >= 2))
-  useEffect(() => { history.replaceState({ ...history.state, pane: mobileMap ? comparing ? 'comparison' : 'map' : 'list' }, '', location.href) }, [mobileMap, comparing])
-  const [isMobile, setIsMobile] = useState(() => matchMedia('(max-width: 720px)').matches)
-  useEffect(() => {
-    const media = matchMedia('(max-width: 720px)')
-    const update = () => setIsMobile(media.matches)
-    media.addEventListener('change', update)
-    return () => media.removeEventListener('change', update)
-  }, [])
-  const mapSurface = !!selected || (isMobile && mobileMap)
-  const showMapStatus = (nearby.active || !!area) && mapSurface && (nearby.locating || !!nearby.error || !snapshot || nearby.loading || !!nearby.lookupError || !nearby.candidates.length || !!nearby.missing || (nearby.origin?.accuracy ?? 0) > 1000)
-  const [mapAttempt, setMapAttempt] = useState(0)
-  const [LazyMapView, setLazyMapView] = useState(createMapView)
-  const mapRef = useRef<HTMLDivElement>(null)
-  const mapNearRef = useRef<HTMLButtonElement>(null)
-  const accountRef = useRef<HTMLButtonElement>(null)
-  const retryMapImport = () => { mapRef.current?.focus(); setLazyMapView(createMapView()); setMapAttempt(n => n + 1) }
-  const skipToMap = () => { if (isMobile) flushSync(() => setMobileMap(true)); if (comparing) document.getElementById('comparison-title')?.focus(); else mapNearRef.current?.focus() }
-  const closeAuth = () => { setAuth(false); requestAnimationFrame(() => accountRef.current?.focus()) }
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
-    const stored = localStorage.getItem('theme')
-    return stored === 'light' || stored === 'dark' ? stored : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
-  })
   useEffect(() => {
     const unsubscribe = pb.authStore.onChange(() => setUser(pb.authStore.record))
     void refreshAuth()
@@ -324,97 +49,279 @@ export default function App() {
     window.addEventListener('focus', onFocus)
     return () => { unsubscribe(); window.removeEventListener('focus', onFocus) }
   }, [])
-  useEffect(() => { if (!auth) setInitialRecovery(false) }, [auth])
-  useShortcut('escape', closeAuth, {
-    when: () => auth && !document.activeElement?.closest('.auth-panel[data-slot="dialog-content"]'),
-    allowInInput: true,
-  })
-  useEffect(() => { document.documentElement.classList.toggle('dark', theme === 'dark'); document.documentElement.style.colorScheme = theme }, [theme])
+  return user
+}
+
+function useSignInPanel() {
+  const [initialRecovery, setInitialRecovery] = useState(() => new URLSearchParams(location.search).get('resend') === 'verification')
+  const [open, setOpen] = useState(initialRecovery)
   useEffect(() => {
-    const handler = () => {
-      if (nearby.locating) nearby.exit()
-      setPath(location.pathname)
-      const compared = comparisonFromURL()
-      setCompareIDs(compared)
-      const next = selectedFromURL()
-      const showMap = !next && (history.state?.pane === 'map' || history.state?.pane === 'comparison')
-      setMobileMap(showMap)
-      if (!next && !selected && !showMap) requestAnimationFrame(() => (document.getElementById('comparison-view-action') ?? document.getElementById('search'))?.focus())
-      if (!next && selected) setRestoreId(selected)
-      else if (next) setRestoreId(null)
-      setSelected(next)
-      if (next) setMobileMap(false)
-    }
-    addEventListener('popstate', handler)
-    return () => removeEventListener('popstate', handler)
-  }, [selected, nearby.locating, nearby.exit])
+    if (!initialRecovery) return
+    const url = new URL(location.href)
+    url.searchParams.delete('resend')
+    history.replaceState(history.state, '', url)
+  }, [])
+  return {
+    open,
+    initialRecovery,
+    show: () => setOpen(true),
+    close: () => {
+      setOpen(false)
+      setInitialRecovery(false)
+      requestAnimationFrame(() => document.getElementById('account')?.focus())
+    },
+  }
+}
 
-  function select(id: string | null) {
+function useRadius() {
+  const [radius, setRadius] = useState(() => {
+    const stored = Number(readPreference('gai.radius'))
+    return stored >= 1 && stored <= 100 ? stored : DEFAULT_RADIUS
+  })
+  return [radius, (next: number) => {
+    const bounded = Math.min(100, Math.max(1, next))
+    setRadius(bounded)
+    writePreference('gai.radius', String(bounded))
+  }] as const
+}
+
+function toPoint(facility: Facility): Point | null {
+  const { id, permitType, coordinates, lastInspectionGrade, lastInspectionScore, scoreStatus } = facility
+  return coordinates ? { id, permitType, coordinates, lastInspectionGrade, lastInspectionScore, scoreStatus } : null
+}
+
+/** The facts a list row and an open place both show. */
+function recordOf({ latestInspectionId, lastInspectionDate, lastInspectionScore, lastInspectionGrade, scoreStatus }: Summary) {
+  return JSON.stringify([latestInspectionId, lastInspectionDate, lastInspectionScore, lastInspectionGrade, scoreStatus])
+}
+
+function mapFit(filters: BrowseFilters, area: MapArea | null, origin: ReturnType<typeof useNearby>['origin'], browse: ReturnType<typeof useBrowse>): MapFit | null {
+  if (area) return { key: 'area' }
+  if (!browse.current) return null
+  if (origin) {
+    const listed = browse.current.facilities.flatMap(facility => facility.coordinates ? [facility.coordinates] : [])
+    return { key: `nearby:${origin.sequence}`, coordinates: [origin.coordinates, ...listed] }
+  }
+  const { q, city, county } = filters
+  if (!q && !city && !county) return { key: 'state', coordinates: null }
+  return browse.points?.length ? { key: `results:${JSON.stringify([q, city, county])}`, coordinates: browse.points.map(point => point.coordinates) } : null
+}
+
+function Workspace() {
+  const [theme, toggleTheme] = useTheme()
+  const user = useUser()
+  const signIn = useSignInPanel()
+  const [helpOpen, setHelpOpen] = useState(false)
+  const openSavedRef = useRef(() => {})
+  const store = useSaved(() => openSavedRef.current())
+  const workspace = useWorkspace(store)
+  const saved = { ...store, save: workspace.savePlace }
+  const { filters, selected, panel, top, comparison, setFilters, showPanel } = workspace
+  const nearby = useNearby()
+  const [radius, setRadius] = useRadius()
+  const [area, setArea] = useState<MapArea | null>(null)
+  const [movement, setMovement] = useState(0)
+  const scope = useMemo<BrowseScope>(() => area ? { kind: 'area', bounds: area.bounds }
+    : nearby.origin ? { kind: 'nearby', coordinates: nearby.origin.coordinates, radius } : { kind: 'state' }, [area, nearby.origin, radius])
+  const browse = useBrowse(filters, scope)
+  const detail = useDetail(selected)
+  const [hovered, setHovered] = useState<string | null>(null)
+
+  const phone = usePhone()
+  const [topBar, setTopBar] = useState<HTMLElement | null>(null)
+  const heights = useSheetHeights(topBar)
+  const [snap, setSnap] = useState<Snap>(() => panel ? 'full' : 'mid')
+  const [filtersOpen, setFiltersOpen] = useState(false)
+  const rememberOpener = useFocusReturn(selected, panel)
+
+  const listed = browse.current?.facilities ?? browse.latest?.facilities
+  const facilities = useMemo<Summary[]>(() => (listed ?? []).map(facility => area && nearby.origin && facility.coordinates
+    ? { ...facility, distanceMiles: distanceMiles(nearby.origin.coordinates, facility.coordinates) }
+    : facility), [listed, area, nearby.origin])
+
+  const selectedPoint = useMemo(() => {
+    if (!selected) return null
+    const loaded = detail.detail?.facility
+    return (loaded && toPoint(loaded)) ?? browse.snapshot?.points.find(point => point.id === selected) ?? null
+  }, [selected, detail.detail, browse.snapshot])
+
+  const row = facilities.find(facility => facility.id === selected)
+  const openRecord = detail.detail && recordOf(detail.detail.facility)
+  const recordsDiffer = !!row && !!openRecord && recordOf(row) !== openRecord
+  // Asks the directory once per record; the list then offers a manual refresh of both.
+  useEffect(() => {
+    if (recordsDiffer) browse.revalidate()
+  }, [recordsDiffer, openRecord])
+
+  const directoryVersion = browse.latest?.version
+  const detailCheckedFor = useRef(directoryVersion)
+  useEffect(() => {
+    if (detailCheckedFor.current && detailCheckedFor.current !== directoryVersion) detail.reload()
+    detailCheckedFor.current = directoryVersion
+  }, [directoryVersion])
+
+  function refreshRecords() {
+    browse.revalidate()
+    detail.reload()
+  }
+
+  useEffect(() => {
+    if (selected) document.querySelector(`[data-result="${CSS.escape(selected)}"]`)?.scrollIntoView({ block: 'nearest' })
+  }, [selected])
+
+  function leaveScope() {
+    setArea(null)
+    setMovement(value => value + 1)
+    nearby.exit()
+  }
+
+  function locate() {
+    setArea(null)
+    nearby.locate()
+    if (phone) showPanel('list')
+  }
+
+  function onArea(next: MapArea) {
+    if (!nearby.locating) setArea(next)
+  }
+
+  function select(id: string) {
     if (nearby.locating) nearby.exit()
-    setRestoreId(id ? null : selected)
-    const url = new URL(location.href)
-    url.pathname = id ? `/facilities/${encodeURIComponent(id)}` : '/'
-    history.replaceState({ ...history.state, pane: mobileMap ? comparing ? 'comparison' : 'map' : 'list' }, '', location.href)
-    history.pushState({ pane: 'list' }, '', url)
-    setPath(location.pathname)
-    setSelected(id)
-    if (id) setMobileMap(false)
+    rememberOpener(id)
+    workspace.openPlace(id)
+    if (phone && snap === 'low') setSnap('mid')
   }
-  function updateComparison(ids: string[]) {
-    const next = [...new Set(ids)].slice(0, 3)
-    const url = new URL(location.href)
-    if (next.length) url.searchParams.set('compare', next.join(',')); else url.searchParams.delete('compare')
-    const removing = next.length < compareIDs.length
-    const pane = removing && next.length < 2 ? 'list' : mobileMap ? next.length >= 2 ? 'comparison' : 'map' : 'list'
-    history.pushState({ pane }, '', url)
-    setCompareIDs(next)
-    if (removing && next.length < 2) setMobileMap(false)
-    if (removing) requestAnimationFrame(() => {
-      const target = document.getElementById(next.length >= 2 && (!isMobile || mobileMap) ? 'comparison-title' : next.length ? 'comparison-selection-title' : selected ? 'facility-title' : 'search')
-      target?.focus()
-    })
-  }
-  const comparison: ComparisonSelection = { ids: compareIDs, toggle: id => updateComparison(compareIDs.includes(id) ? compareIDs.filter(item => item !== id) : [...compareIDs, id]) }
-  const comparisonNames = new Map([...facilities, ...nearby.facilities, ...(currentDetail?.detail ? [currentDetail.detail.facility] : [])].map(f => [f.id, facilityLabel(f)]))
-  function viewComparison() { history.pushState({ pane: 'comparison' }, '', location.href); setMobileMap(true); requestAnimationFrame(() => document.getElementById('comparison-title')?.focus()) }
-  function applyIntent(intent: SearchIntent) {
-    clearArea(); setQuery(''); setPermit(intent.permit); setSort(intent.sort)
-    setFilters({ name: intent.name, address: intent.address, minScore: intent.minScore == null ? '' : String(intent.minScore), maxScore: intent.maxScore == null ? '' : String(intent.maxScore), radius: String(intent.radius || 25) })
-    if (intent.nearby) { if (!nearby.origin) nearby.locate() } else nearby.exit()
-  }
-  function toggleTheme() {
-    const next = theme === 'dark' ? 'light' : 'dark'
-    setTheme(next)
-    localStorage.setItem('theme', next)
-  }
-  const accountRoute = path.match(/^\/(verify|reset-password)\/([^/]+)\/?$/)
-  if (accountRoute) return <AccountLink key={path} kind={accountRoute[1] as 'verify' | 'reset-password'} token={accountRoute[2]} />
 
-  return <AIUsageProvider userId={user?.collectionName === 'users' ? user.id : ''} onSignIn={() => setAuth(true)}>
-    <div className="sr-only" role="status" aria-atomic="true">{(nearby.active || area) && !status.error ? status.text : ''}</div>
-    <div className="sr-only" role="alert" aria-atomic="true">{(nearby.active || area) && status.error ? status.text : ''}</div>
-    <Header theme={theme} toggleTheme={toggleTheme} user={user} auth={auth} setAuth={setAuth} home={() => select(null)} accountRef={accountRef} />
-    {auth && <AuthImportBoundary key={authAttempt} onClose={closeAuth} onRetry={retryAuthImport}><Suspense fallback={<AuthImportFallback onClose={closeAuth} />}><LazyAuthPanel initialRecovery={initialRecovery} onClose={closeAuth} onSignedIn={closeAuth} /></Suspense></AuthImportBoundary>}
-    <main className="workspace">
-      <aside className={`sidebar ${mobileMap ? 'mobile-hidden' : ''}`}>
-        <ComparisonTray ids={compareIDs} items={comparisonData.items} names={comparisonNames} onRemove={id => updateComparison(compareIDs.filter(item => item !== id))} onClear={() => updateComparison([])} onView={viewComparison} />
-        {selected ? <FacilityDetail comparison={comparison} key={selected} id={selected} mapped={snapshot ? !!selectedPoint : undefined} coordinates={snapshot ? selectedPoint?.coordinates ?? null : undefined} origin={nearby.origin} retryMap={!snapshot && !pointsLoading ? retryPoints : null} nearby={nearby.active} onClose={() => select(null)} user={user} detail={currentDetail?.detail ?? null} error={currentDetail?.error ?? ''} load={loadDetail} onSignIn={() => setAuth(true)} /> :
-          <Directory comparison={comparison} discovery={<><DiscoveryFilters filters={filters} onFilters={next => { clearArea(); setFilters(next) }} onIntent={applyIntent} nearby={nearby.active} cancelKey={JSON.stringify([query, permit, sort, filters, selected, nearby.active, nearby.origin?.sequence])} />{constrained && !area && <p className="muted">The map shows mapped places from these results; unmapped matches stay in the list.</p>}</>} area={!!area} leaveArea={leaveArea} query={query} setQuery={updateQuery} permit={permit} setPermit={setPermit} sort={sort} setSort={value => { clearArea(); setSort(value) }} snapshot={snapshot} facilities={facilities} searchMessage={searchMessage} searching={searching} restoreId={restoreId} onRestored={onRestored} select={select} nearby={nearby} startNearby={startNearby} mapMessage={mapMessage} pointsLoading={pointsLoading} retryPoints={retryPoints} status={status} skipToMap={skipToMap} />}
-      </aside>
-      <div ref={mapRef} tabIndex={-1} className={`map-panel ${mobileMap ? '' : 'mobile-hidden'}`}>
-        {comparing ? <FacilityCompare onClear={() => updateComparison([])} items={comparisonData.items} retry={comparisonData.retry} onRemove={id => updateComparison(compareIDs.filter(item => item !== id))} /> : <>
-        {mapMessage && (!nearby.active || (!!snapshot && mapSurface)) && <div className="map-notices"><p className="map-message" role="status">{mapMessage}</p></div>}
-        {showMapStatus && <div className="map-message nearby-map-status">
-          <NearbyStatus status={status} />
-          {!nearby.locating && !nearby.error && !snapshot && !pointsLoading && <button onClick={() => { mapNearRef.current?.focus(); retryPoints() }}>Retry map data</button>}
-          {nearby.lookupError && <button onClick={() => { mapNearRef.current?.focus(); nearby.retry() }}>Try again</button>}
-          <button onClick={() => { mapNearRef.current?.focus(); leaveArea() }}>All Georgia</button>
-        </div>}
-        <button ref={mapNearRef} className="map-near" onClick={nearby.locating ? nearby.exit : startNearby}><LocateFixed size={17} aria-hidden /> {nearby.locating ? 'Cancel locating' : 'Near me'}</button>
-        <MapImportBoundary key={mapAttempt} onRetry={retryMapImport}><Suspense fallback={<div className="map-failure">Loading map…</div>}><LazyMapView filtered={!area && (nearby.active ? !!nearby.origin : constrained)} selectedPoint={selectedPoint} statewidePoints={points} fitPoints={fitPoints} ready={!!snapshot} origin={nearby.origin} nearby={nearby.active} selected={selected} onSelect={select} theme={theme} detail={currentDetail?.detail?.facility ?? null} detailError={!!currentDetail?.error} area={!!area} reset={reset} onArea={onArea} cancelKey={`${movementVersion}-${permit}-${mobileMap}-${selected}-${JSON.stringify(filters)}-${sort}`} /></Suspense></MapImportBoundary>
-        </>}
-      </div>
-      <ToggleGroup className="mobile-switch" aria-label="View" value={[mobileMap ? 'map' : 'list']} onValueChange={value => setMobileMap(value[0] === 'map')} deselectable={false}><Toggle value="list">List</Toggle><Toggle value="map">{comparing ? 'Compare' : 'Map'}</Toggle></ToggleGroup>
+  function openSaved() {
+    workspace.openPanel('saved')
+    setSnap('full')
+  }
+  openSavedRef.current = openSaved
+
+  function openCompare() {
+    workspace.openPanel('compare')
+    setSnap('full')
+  }
+
+  function closeTray() {
+    workspace.openPanel(null)
+    setSnap('mid')
+  }
+
+  const toggleSaved = () => panel && (!phone || top === 'tray') ? closeTray() : openSaved()
+
+  function search(query: string) {
+    if (query) leaveScope()
+    setFilters({ ...filters, q: query || undefined })
+    if (phone && top !== 'list') showPanel('list')
+  }
+
+  function pickArea(kind: AreaKind, name: string) {
+    setFilters({ ...filters, q: undefined, [kind]: name })
+    if (phone) showPanel('list')
+  }
+
+  function submitSearch() {
+    const results = browse.current
+    if (filters.q && results?.total === 1) select(results.facilities[0].id)
+    else if (phone) (document.activeElement as HTMLElement).blur()
+  }
+
+  function showAll() {
+    leaveScope()
+    setFilters(withoutFilters({ sort: filters.sort }))
+    document.getElementById('search')?.focus()
+  }
+
+  function applyIntent(intent: SearchIntent) {
+    setArea(null)
+    setFilters({
+      name: intent.name || undefined,
+      address: intent.address || undefined,
+      permit: intent.permit || undefined,
+      minScore: intent.minScore ?? undefined,
+      maxScore: intent.maxScore ?? undefined,
+      sort: intent.sort || undefined,
+    })
+    setRadius(intent.radius || DEFAULT_RADIUS)
+    if (!intent.nearby) nearby.exit()
+    else if (!nearby.origin) nearby.locate()
+  }
+
+  function dismissTop() {
+    if (signIn.open) signIn.close()
+    else if (panel && (top === 'tray' || !selected || document.activeElement?.closest('.tray-panel'))) {
+      if (panel === 'compare') workspace.openPanel('saved')
+      else closeTray()
+    } else if (selected) workspace.closePlace()
+  }
+  useShortcut('escape', dismissTop, { allowInInput: true, when: () => !helpOpen && !document.activeElement?.closest('[data-slot="dialog-content"], [role="listbox"], [role="alertdialog"], [aria-expanded="true"][role="combobox"]') })
+
+  const nearbyStatus = nearby.locating
+    ? <p className="scope-note" role="status">Finding your location… <button type="button" className="link-button" onClick={nearby.exit}>Cancel</button></p>
+    : nearby.error
+      ? <div className="scope-note" role="alert">{nearby.error} <button type="button" className="link-button" onClick={locate}>Try again</button> <button type="button" className="link-button" onClick={leaveScope}>Browse all Georgia</button></div>
+      : nearby.origin && nearby.origin.accuracy > 1000
+        ? <p className="scope-note" role="status">Your location is approximate; results may be less precise.</p>
+        : null
+
+  const mapNotices = <>
+    {browse.pointsError && <p role="alert">{browse.pointsError} <button type="button" className="link-button" onClick={browse.revalidate}>Retry map data</button></p>}
+    {browse.pointsUpdating && <p role="status">Updating the map to match the list…</p>}
+    {browse.snapshot?.stale && <p role="status">Showing map records{browse.snapshot.generatedAt && ` from ${new Date(browse.snapshot.generatedAt).toLocaleString()}`}. Newer ones may be available.</p>}
+    {nearby.locating && <p>Finding your location…</p>}
+    {nearby.error && <p>{nearby.error}</p>}
+  </>
+  const hasNotices = !!(browse.pointsError || browse.pointsUpdating || browse.snapshot?.stale || nearby.locating || nearby.error)
+
+  return <AIUsageProvider userId={user?.collectionName === 'users' ? user.id : ''} onSignIn={signIn.show}>
+    <nav className="skip-links" aria-label="Skip to">
+      <a href="#results" onClick={() => showPanel('list')}>Skip to results</a>
+      <a href="#map">Skip to map</a>
+      {panel === 'compare' && <a href="#tray">Skip to comparison</a>}
+    </nav>
+    <main className="app" data-detail={selected ? '' : undefined} style={{ ['--attribution-offset' as string]: `${phone ? Math.min(heights[snap], heights.mid) : 0}px` }}>
+      <header className="top" ref={setTopBar}>
+        <TopBar savedCount={saved.entries.length} savedOpen={!!panel} theme={theme} user={user} authOpen={signIn.open}
+          onHome={() => { if (selected) workspace.closePlace() }} onSaved={toggleSaved} onHelp={() => setHelpOpen(true)} onTheme={toggleTheme}
+          onAccount={signIn.open ? signIn.close : signIn.show} />
+        <SearchBox value={filters.q ?? ''} suggestions={browse.current?.suggestions ?? null} onChange={search} onPickPlace={select} onPickArea={pickArea} onSubmit={submitSearch} />
+      </header>
+      <MapPanel locating={nearby.locating} onLocate={locate} onCancelLocate={nearby.exit} notices={hasNotices ? mapNotices : null}
+        points={browse.points ?? []} selected={selectedPoint} hovered={hovered} origin={nearby.origin} fit={mapFit(filters, area, nearby.origin, browse)}
+        bottomInset={phone ? Math.min(heights[snap], heights.mid) : 0} theme={theme} cancelKey={`${movement}`}
+        onSelect={select} onHover={setHovered} onArea={onArea} onShowAll={leaveScope} />
+      <WorkspaceSheet phone={phone} top={top} snap={snap} heights={heights} onSnap={setSnap} onEscape={dismissTop}>
+        <ResultsPanel browse={browse} recordsDiffer={recordsDiffer} onRefreshRecords={refreshRecords} scope={scope} filters={filters} facilities={facilities} selected={selected} hovered={hovered} saved={saved} comparison={comparison}
+          nearbyStatus={nearbyStatus} offerCompare={workspace.compareChanged || !!selected && comparison.ids.includes(selected)} filtersOpen={filtersOpen}
+          more={<MoreFilters filters={filters} permits={browse.latest?.facets.permits ?? []} radius={radius} nearby={!!nearby.origin}
+            onApply={(next, miles) => { setRadius(miles); setFilters(next) }} onIntent={applyIntent}
+            cancelKey={JSON.stringify([filters, selected, area, nearby.origin?.sequence])} />}
+          onFiltersOpen={() => { setFiltersOpen(open => !open); if (snap === 'low') setSnap('mid') }}
+          onChange={setFilters} onCounty={county => setFilters({ ...filters, county })} onQuery={search} onShowAll={showAll} onLeaveScope={leaveScope}
+          onSelect={select} onHover={setHovered} onCompare={openCompare} />
+        {selected && <aside className="detail-panel" aria-label="Place detail" key={selected}>
+          <FacilityDetail id={selected} detail={detail.detail} error={detail.error} missing={detail.missing} reload={detail.reload}
+            onClose={workspace.closePlace} user={user} onSignIn={signIn.show}
+            mapped={browse.snapshot ? !!selectedPoint : undefined} coordinates={browse.snapshot ? selectedPoint?.coordinates ?? null : undefined}
+            origin={nearby.origin} retryMap={!browse.snapshot && browse.pointsError ? browse.revalidate : null}
+            saved={saved} comparison={comparison} onHelp={() => setHelpOpen(true)} />
+        </aside>}
+        {panel && <section className="tray-panel" id="tray" tabIndex={-1} data-panel={panel} aria-label={panel === 'compare' ? 'Comparison' : 'Saved places'}>
+          {panel === 'compare' && comparison.ids.length >= 2
+            ? <FacilityCompare saved={saved} comparison={comparison} onOpen={select} onBack={() => workspace.openPanel('saved')} onClose={closeTray} />
+            : <SavedPlaces saved={saved} comparison={comparison} onOpen={select} onCompare={openCompare} onClose={closeTray} />}
+        </section>}
+      </WorkspaceSheet>
     </main>
+    {signIn.open && <AuthDialog initialRecovery={signIn.initialRecovery} onClose={signIn.close} />}
+    <GradeHelp open={helpOpen} onClose={() => setHelpOpen(false)} />
+    <ToastRegion>{() => <Toast><ToastTitle /><ToastAction /><ToastClose className="icon-action" aria-label="Dismiss"><X size={16} aria-hidden /></ToastClose></Toast>}</ToastRegion>
   </AIUsageProvider>
+}
+
+export default function App() {
+  const account = location.pathname.match(/^\/(verify|reset-password)\/([^/]+)\/?$/)
+  if (account) return <AccountLink kind={account[1] as 'verify' | 'reset-password'} token={account[2]} />
+  return <Workspace />
 }
