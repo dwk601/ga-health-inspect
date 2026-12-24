@@ -73,10 +73,11 @@ function StaleNote({ result }: { result: BrowseResponse }) {
   return <p className="scope-note stale" role="status">The inspection source is unavailable. Showing records from {new Date(result.generatedAt).toLocaleString()}.</p>
 }
 
-export function ResultsPanel({ browse, outdated, scope, filters, facilities, selected, hovered, saved, comparison, offerCompare, nearbyStatus, filtersOpen, more, onFiltersOpen, onChange, onCounty, onQuery, onShowAll, onLeaveScope, onSelect, onHover, onCompare }: {
+export function ResultsPanel({ browse, recordsDiffer, onRefreshRecords, scope, filters, facilities, selected, hovered, saved, comparison, offerCompare, nearbyStatus, filtersOpen, more, onFiltersOpen, onChange, onCounty, onQuery, onShowAll, onLeaveScope, onSelect, onHover, onCompare }: {
   browse: Browse
-  /** The open place has a newer record than its row. */
-  outdated: boolean
+  /** The open place and its row disagree; which of them is newer is unknown. */
+  recordsDiffer: boolean
+  onRefreshRecords: () => void
   scope: BrowseScope
   filters: BrowseFilters
   facilities: Summary[]
@@ -124,7 +125,7 @@ export function ResultsPanel({ browse, outdated, scope, filters, facilities, sel
     <div className="list" aria-busy={updating}>
       {nearbyStatus}
       {shown?.stale && <StaleNote result={shown} />}
-      {outdated && <p className="scope-note" role="status">The open place has a newer record than this list. <button type="button" className="link-button" onClick={() => { document.getElementById('results')?.focus(); browse.revalidate() }}>Refresh list</button></p>}
+      {recordsDiffer && <p className="scope-note" role="status">The open place and this list show different records. <button type="button" className="link-button" onClick={() => { document.getElementById('results')?.focus(); onRefreshRecords() }}>Refresh both</button></p>}
       <ScopeNotes browse={browse} scope={scope} filters={filters} onLeaveScope={onLeaveScope} />
       {browse.error ? <div className="void" role="alert"><p>{browse.error}</p><div><button type="button" className="button" onClick={browse.refresh}>Try again</button>{chips.length > 0 && <button type="button" className="link-button" onClick={() => onChange(withoutFilters(filters))}>Reset filters</button>}</div></div>
         : loading ? <Skeleton />

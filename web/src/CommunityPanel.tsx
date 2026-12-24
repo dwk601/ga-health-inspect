@@ -6,7 +6,7 @@ import type { Contribution, Detail } from './types'
 
 type Item = Contribution & RecordModel
 type Removal = { kind: 'ratings' | 'comments'; item: Item; launcher: HTMLButtonElement }
-const createRemovalConfirmation = () => lazy(() => import('./RemovalConfirmation'))
+const RemovalConfirmation = lazy(() => import('./RemovalConfirmation'))
 
 class RemovalImportBoundary extends Component<{ children: ReactNode; onFailure: () => void }, { failed: boolean }> {
   state = { failed: false }
@@ -36,7 +36,7 @@ export function CommunityPanel({ facilityId, average, mapped, coordinates, origi
   const [message, setMessage] = useState(''); const [loadError, setLoadError] = useState(''); const [loaded, setLoaded] = useState(false); const [version, setVersion] = useState(0)
   const [editing, setEditing] = useState<string | null>(null)
   const [removal, setRemoval] = useState<Removal | null>(null)
-  const [Confirmation, setConfirmation] = useState(createRemovalConfirmation)
+  const [removalFailed, setRemovalFailed] = useState(false)
   const [ratingPending, setRatingPending] = useState(false); const [commentPending, setCommentPending] = useState(false)
   const generation = useRef(0)
   const locationRequest = useRef(0)
@@ -124,15 +124,13 @@ export function CommunityPanel({ facilityId, average, mapped, coordinates, origi
   }
   function requestRemoval(kind: 'ratings' | 'comments', item: Item, launcher: HTMLButtonElement) {
     setMessage('')
+    setRemovalFailed(false)
     setRemoval({ kind, item, launcher })
   }
   function removalLoadFailed() {
-    // A failed lazy import is cached, so a retry needs a new one.
-    setConfirmation(createRemovalConfirmation())
-    setMessage('Could not load removal confirmation. Please try again.')
+    setMessage('Could not load removal confirmation. Reload the page to try again.')
+    setRemovalFailed(true)
     setRemoval(null)
-    const target = removal?.launcher.isConnected ? removal.launcher : document.getElementById('community-title')
-    target?.focus()
   }
   async function remove(kind: 'ratings' | 'comments', item: Item) {
     try { await pb.collection(kind).delete(item.id); setMessage('Removed.'); updated(); return true } catch (e) {
@@ -183,6 +181,8 @@ export function CommunityPanel({ facilityId, average, mapped, coordinates, origi
       ? <p>Verify your email to post a rating or comment. Ratings require being at the place. <button className="link-button" onClick={resendVerification}>Resend verification email</button></p>
       : <><p>Sign in with a verified email to rate this place or leave a comment. Ratings require being at the place.</p><button type="button" className="button" onClick={onSignIn}>Sign in to contribute</button></>}</div>}
     <p role="status" className="form-status">{message || loadError || (!loaded ? 'Loading visitor contributions…' : '')}</p>
+    {/* The browser remembers a failed import, so only a reload fetches it again. */}
+    {removalFailed && <button type="button" className="button" autoFocus onClick={() => location.reload()}>Reload page</button>}
 
     <h3>Ratings{ratings.length > 0 && <span className="count">{ratings.length}</span>}</h3>
     {loaded && ratings.length === 0 && <p className="muted">No ratings yet.</p>}
@@ -212,7 +212,7 @@ export function CommunityPanel({ facilityId, average, mapped, coordinates, origi
     {user?.verified && user.role === 'admin' && <form onSubmit={role} className="role-form"><h3>Change user role</h3><label htmlFor="user-id">User ID<input id="user-id" name="userId" required /></label><label htmlFor="user-role">Role<select id="user-role" name="role"><option value="user">User</option><option value="moderator">Moderator</option><option value="admin">Admin</option></select></label><button type="submit" className="button">Update role</button></form>}
     {removal && <RemovalImportBoundary onFailure={removalLoadFailed}>
       <Suspense fallback={<p role="status">Loading removal confirmation…</p>}>
-        <Confirmation kind={removal.kind} launcher={removal.launcher} onRemove={() => remove(removal.kind, removal.item)} onClose={() => setRemoval(null)} />
+        <RemovalConfirmation kind={removal.kind} launcher={removal.launcher} onRemove={() => remove(removal.kind, removal.item)} onClose={() => setRemoval(null)} />
       </Suspense>
     </RemovalImportBoundary>}
   </section>

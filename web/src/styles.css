@@ -274,7 +274,7 @@ a { text-underline-offset: 3px; }
 .near-me { position: absolute; top: 14px; right: 68px; z-index: 11; font-size: 14px; }
 .map-notices { position: absolute; top: 62px; right: 68px; z-index: 11; display: grid; gap: 6px; max-width: min(320px, calc(100% - 82px)); font-size: 13px; }
 .map-notices p { margin: 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); box-shadow: var(--shadow); }
-.map-failure { display: grid; justify-items: start; align-content: center; gap: 8px; height: 100%; margin: 0; padding: 70px 32px 32px; }
+.map-failure { display: grid; justify-items: start; align-content: center; gap: 8px; height: 100%; margin: 0; padding: 70px 32px 32px; overflow: auto; }
 .origin-marker { display: inline-flex; padding: 3px 8px; border: 2px solid var(--ink); border-radius: 5px; background: var(--surface); color: var(--ink); font-size: 12px; font-weight: 700; white-space: nowrap; box-shadow: var(--shadow); }
 .maplibregl-marker:has(.origin-marker) { z-index: 1; }
 .map-tip { z-index: 3; pointer-events: none; max-width: 240px !important; }
@@ -358,6 +358,7 @@ a { text-underline-offset: 3px; }
   .near-me { top: 12px; right: auto; left: 12px; }
   .map .zoom { top: 12px; right: 12px; }
   .map-notices { top: 64px; right: auto; left: 12px; }
+  .map-failure { padding: 64px 16px calc(12px + var(--attribution-offset, 0px)); }
   .map .maplibregl-ctrl-bottom-right, .map .maplibregl-ctrl-bottom-left { bottom: var(--attribution-offset, 0); }
 
   .sheet[data-slot="drawer-content"] { position: fixed; top: auto; right: 0; bottom: 0; left: 0; display: flex; flex-direction: column; width: 100%; max-width: none; max-height: none; margin: 0; padding: 0; overflow: visible; border: 0; border-top: 1px solid var(--control); border-radius: 10px 10px 0 0; background: var(--surface); color: var(--ink); z-index: 5; }
@@ -417,6 +418,9 @@ a { text-underline-offset: 3px; }
 @media (max-height: 480px) {
   .map .zoom { grid-auto-flow: column; }
   .zoom .icon-action + .icon-action { border-top: 0; border-left: 1px solid var(--line); }
+}
+@media (max-width: 760px) and (max-height: 480px) {
+  .map-failure { grid-auto-flow: column; justify-content: start; align-items: center; padding-top: 12px; padding-left: 140px; }
 }
 @media (min-width: 761px) and (max-height: 480px) {
   @container map (min-width: 261px) { .near-me { right: 150px; } }

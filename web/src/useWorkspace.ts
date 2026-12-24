@@ -52,10 +52,17 @@ function urlFor({ selected, filters, compare, panel }: Route) {
   return url.pathname + url.search.replaceAll('%2C', ',')
 }
 
+/** Saved ticks decide for saved places; the visitor's open comparison is the only record of unsaved ones. */
+function initialSelection({ compare, own }: Route, saved: SavedStore) {
+  const ticked = saved.entries.filter(entry => entry.cmp).map(entry => entry.id)
+  if (!own) return ticked
+  return [...new Set([...compare.filter(id => ticked.includes(id) || !saved.get(id)), ...ticked])].slice(0, COMPARE_LIMIT)
+}
+
 export function useWorkspace(saved: SavedStore) {
   const [route, setRoute] = useState(readRoute)
   const [compareChanged, setCompareChanged] = useState(false)
-  const [ownIds, setOwnIds] = useState(() => saved.entries.filter(entry => entry.cmp).map(entry => entry.id))
+  const [ownIds, setOwnIds] = useState(() => initialSelection(route, saved))
 
   useEffect(() => {
     const restore = () => setRoute(readRoute())
@@ -98,17 +105,15 @@ export function useWorkspace(saved: SavedStore) {
     else navigate({ panel, top }, 'push')
   }
 
-  /** A comparison from a link changes on its own; every other change is to the visitor's selection. */
+  /** Edits what is on screen. Unless that came from a link, the result becomes the visitor's selection. */
   function updateCompare(change: (ids: string[]) => string[]) {
     const current = readRoute()
     const open = current.panel === 'compare'
-    if (open) {
-      const compare = change(current.compare)
-      navigate({ compare, panel: compare.length >= 2 ? 'compare' : 'saved' }, 'replace')
-    }
+    const next = change(open ? current.compare : ownIds)
+    if (open) navigate({ compare: next, panel: next.length >= 2 ? 'compare' : 'saved' }, 'replace')
     if (open && !current.own) return
     setCompareChanged(true)
-    setOwnIds(change)
+    setOwnIds(next)
   }
 
   const ids = route.panel === 'compare' ? route.compare : ownIds
