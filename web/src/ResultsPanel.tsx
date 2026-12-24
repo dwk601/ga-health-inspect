@@ -70,7 +70,7 @@ function ScopeNotes({ browse, scope, filters, onLeaveScope }: { browse: Browse; 
 }
 
 function StaleNote({ result }: { result: BrowseResponse }) {
-  return <p className="scope-note stale" role="status">The inspection source is unavailable. Showing records from {new Date(result.generatedAt).toLocaleString()}.</p>
+  return <p className="scope-note stale" role="status">Showing records from {new Date(result.generatedAt).toLocaleString()}. Newer ones may be available.</p>
 }
 
 export function ResultsPanel({ browse, recordsDiffer, onRefreshRecords, scope, filters, facilities, selected, hovered, saved, comparison, offerCompare, nearbyStatus, filtersOpen, more, onFiltersOpen, onChange, onCounty, onQuery, onShowAll, onLeaveScope, onSelect, onHover, onCompare }: {

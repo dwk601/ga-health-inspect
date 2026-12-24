@@ -3,6 +3,7 @@ import { ApiError, browse, getPoints } from './api'
 import type { BrowseFilters, BrowseRequest, BrowseResponse, BrowseScope, Point, Snapshot } from './types'
 
 const DEBOUNCE_MS = 200
+const FOLLOW_UP_MS = 5000
 
 /** The server rejects a sort that does not fit the scope or the search. */
 function validFilters(filters: BrowseFilters, scope: BrowseScope): BrowseFilters {
@@ -22,6 +23,21 @@ function isSnapshotChange(error: unknown) {
 function matchedPoints(points: Point[], mask: string) {
   const bytes = atob(mask)
   return points.filter((_, index) => bytes.charCodeAt(index >> 3) & (1 << (index & 7)))
+}
+
+/** Asks once more after a stale answer, when a rebuild may have finished. Only a fresh answer allows another. */
+function useStaleFollowUp(answer: { stale: boolean } | null, ask: (signal: AbortSignal) => void) {
+  const asked = useRef(false)
+  const latest = useRef(ask)
+  latest.current = ask
+  useEffect(() => {
+    if (!answer) return
+    if (!answer.stale) { asked.current = false; return }
+    if (asked.current) return
+    const controller = new AbortController()
+    const timer = setTimeout(() => { asked.current = true; latest.current(controller.signal) }, FOLLOW_UP_MS)
+    return () => { clearTimeout(timer); controller.abort() }
+  }, [answer])
 }
 
 type Loaded = { key: string; page: BrowseResponse }
@@ -54,6 +70,15 @@ export function useBrowse(filters: BrowseFilters, scope: BrowseScope) {
 
   const current = loaded?.key === key ? loaded.page : null
   const error = failure?.key === key ? failure.message : ''
+
+  // A failed follow-up changes nothing: the stale answer and its notice stay.
+  useStaleFollowUp(current, signal => {
+    browse(request, signal).then(page => {
+      if (signal.aborted || !current) return
+      const unchanged = page.version === current.version && page.asOf === current.asOf
+      setLoaded({ key, page: unchanged ? { ...page, facilities: current.facilities, nextOffset: current.nextOffset } : page })
+    }).catch(() => {})
+  })
 
   function loadMore() {
     if (!current || current.nextOffset === null) return
@@ -115,6 +140,11 @@ function useMapMembership(page: BrowseResponse | null, restart: () => void) {
     load()
     return () => request.current?.abort()
   }, [load])
+
+  // While the directory is stale too, its own follow-up brings the map along.
+  useStaleFollowUp(page && !page.stale ? snapshot : null, signal => {
+    getPoints(signal).then(data => { if (!signal.aborted) setSnapshot(data) }).catch(() => {})
+  })
 
   useEffect(() => {
     if (!page || !snapshot) return

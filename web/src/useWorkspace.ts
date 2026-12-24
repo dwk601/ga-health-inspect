@@ -116,6 +116,12 @@ export function useWorkspace(saved: SavedStore) {
     setOwnIds(next)
   }
 
+  /** Saving a place the visitor already compares stores its tick too. */
+  function savePlace(id: string) {
+    saved.save(id)
+    if (ownIds.includes(id)) setCompareChanged(true)
+  }
+
   const ids = route.panel === 'compare' ? route.compare : ownIds
   const comparison: ComparisonSelection = {
     ids,
@@ -128,6 +134,7 @@ export function useWorkspace(saved: SavedStore) {
     comparison,
     /** The visitor changed the selection during this visit, rather than only restoring it. */
     compareChanged,
+    savePlace,
     openPlace,
     closePlace,
     openPanel,

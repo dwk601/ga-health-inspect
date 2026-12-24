@@ -128,6 +128,8 @@ test('an edit after Back saves the comparison on screen, and a reload keeps unsa
   render(<App />)
   await visitor.click(await screen.findByRole('button', { name: 'Back to saved' }))
   for (const name of names.slice(0, 3)) expect((await screen.findByRole<HTMLInputElement>('checkbox', { name: `Compare ${name}` })).checked).toBe(true)
+  await visitor.click(savedPanel().getByRole('button', { name: `Save ${alder}` }))
+  expect(ticked()).toEqual([alder])
 })
 
 test('a browser that blocks storage still opens and saves for the visit', async () => {

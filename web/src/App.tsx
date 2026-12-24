@@ -113,8 +113,9 @@ function Workspace() {
   const signIn = useSignInPanel()
   const [helpOpen, setHelpOpen] = useState(false)
   const openSavedRef = useRef(() => {})
-  const saved = useSaved(() => openSavedRef.current())
-  const workspace = useWorkspace(saved)
+  const store = useSaved(() => openSavedRef.current())
+  const workspace = useWorkspace(store)
+  const saved = { ...store, save: workspace.savePlace }
   const { filters, selected, panel, top, comparison, setFilters, showPanel } = workspace
   const nearby = useNearby()
   const [radius, setRadius] = useRadius()
@@ -267,7 +268,7 @@ function Workspace() {
   const mapNotices = <>
     {browse.pointsError && <p role="alert">{browse.pointsError} <button type="button" className="link-button" onClick={browse.revalidate}>Retry map data</button></p>}
     {browse.pointsUpdating && <p role="status">Updating the map to match the list…</p>}
-    {browse.snapshot?.stale && <p role="status">Showing an older map snapshot{browse.snapshot.generatedAt && ` from ${new Date(browse.snapshot.generatedAt).toLocaleString()}`} because the inspection source is unavailable.</p>}
+    {browse.snapshot?.stale && <p role="status">Showing map records{browse.snapshot.generatedAt && ` from ${new Date(browse.snapshot.generatedAt).toLocaleString()}`}. Newer ones may be available.</p>}
     {nearby.locating && <p>Finding your location…</p>}
     {nearby.error && <p>{nearby.error}</p>}
   </>
